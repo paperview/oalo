@@ -540,3 +540,104 @@ pub fn merge_worktree_to_main(project_id: &str, branch: &str) -> Result<String, 
     let out = git_cmd(&repo, &["merge", "--no-ff", branch, "-m", &format!("Merge {branch} via Oalo")])?;
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llama::with_test_oalo_home;
+
+    fn init_temp_git_repo(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("oalo_wt_test_{name}_{}", uuid::Uuid::new_v4()));
+        let oalo_home = root.join("oalo_home");
+        let repo = root.join("repo");
+        create_dir_all(&oalo_home).unwrap();
+        create_dir_all(&repo).unwrap();
+
+        git_cmd(&repo, &["init", "-b", "main"]).unwrap();
+        git_cmd(&repo, &["config", "user.name", "Oalo Test"]).unwrap();
+        git_cmd(&repo, &["config", "user.email", "test@oalo.local"]).unwrap();
+        write(repo.join("README.md"), "# Demo Repo\ninitial line\n").unwrap();
+        write(repo.join("app.txt"), "v1\n").unwrap();
+        git_cmd(&repo, &["add", "-A"]).unwrap();
+        git_cmd(&repo, &["commit", "-m", "Initial commit"]).unwrap();
+        (root, oalo_home)
+    }
+
+    #[test]
+    fn full_real_git_worktree_checkpoint_rewind_commit_merge_lifecycle() {
+        let (root, oalo_home) = init_temp_git_repo("lifecycle");
+        let repo = root.join("repo");
+        let _guard = with_test_oalo_home(oalo_home);
+
+        // 1. Add project and create a real isolated git worktree thread
+        let project = add_project(repo.to_string_lossy().to_string()).unwrap();
+        assert_eq!(project.default_branch, "main");
+        assert_eq!(list_projects().len(), 1);
+
+        let thread = create_thread(
+            project.id.clone(),
+            "Add feature X".to_string(),
+            "local".to_string(),
+            "test-model".to_string(),
+            true,
+        )
+        .unwrap();
+        assert!(thread.use_worktree);
+        assert!(thread.branch.starts_with("oalo/add-feature-x-"));
+        let wt_dir = PathBuf::from(&thread.cwd);
+        assert!(wt_dir.is_dir(), "worktree directory should exist on disk");
+        assert_ne!(wt_dir, repo, "worktree should be isolated from main checkout");
+
+        // 2. Make edits (modify tracked file + add new untracked file) inside the worktree
+        write(wt_dir.join("app.txt"), "v2 from worktree\n").unwrap();
+        write(wt_dir.join("feature.txt"), "hello feature\n").unwrap();
+        // Verify main repo checkout is completely untouched
+        assert_eq!(read_to_string(repo.join("app.txt")).unwrap(), "v1\n");
+        assert!(!repo.join("feature.txt").exists());
+
+        // 3. Inspect diff — must report both modified & new files plus diff previews
+        let diff = inspect_worktree_diff(&thread.cwd).unwrap();
+        assert!(diff.has_changes);
+        assert_eq!(diff.branch, thread.branch);
+        assert!(diff.files.iter().any(|f| f.path == "app.txt" && f.additions == 1 && f.deletions == 1));
+        assert!(diff.files.iter().any(|f| f.path == "feature.txt" && f.status == "new"));
+        assert!(diff.diff_text.contains("+v2 from worktree"));
+        assert!(diff.diff_text.contains("+hello feature"));
+
+        // 4. Create checkpoint #1, then corrupt/add files, then rewind back to checkpoint #1
+        let cp1 = create_checkpoint(&thread.cwd, &thread.id, "before risky edit").unwrap();
+        assert!(cp1.starts_with("refs/oalo/checkpoints/"));
+
+        write(wt_dir.join("app.txt"), "BROKEN CONTENT\n").unwrap();
+        write(wt_dir.join("unwanted.tmp"), "junk\n").unwrap();
+        assert!(wt_dir.join("unwanted.tmp").exists());
+
+        rewind_checkpoint(&thread.cwd, &cp1).unwrap();
+        assert_eq!(read_to_string(wt_dir.join("app.txt")).unwrap(), "v2 from worktree\n");
+        assert_eq!(read_to_string(wt_dir.join("feature.txt")).unwrap(), "hello feature\n");
+        assert!(
+            !wt_dir.join("unwanted.tmp").exists(),
+            "rewind_checkpoint should remove untracked files created after checkpoint"
+        );
+
+        // 5. Commit inside the worktree (local only, push=false)
+        let commit_res = commit_and_push(&thread.cwd, "Implement feature X", false, false).unwrap();
+        assert!(commit_res.commit_sha.is_some());
+        assert!(!commit_res.pushed);
+        let after_commit_diff = inspect_worktree_diff(&thread.cwd).unwrap();
+        assert!(!after_commit_diff.has_changes, "worktree should be clean after commit");
+
+        // 6. Merge worktree branch back into main and assert changes land on main
+        let merge_out = merge_worktree_to_main(&project.id, &thread.branch).unwrap();
+        assert!(merge_out.contains("Merge") || merge_out.contains("feature.txt"));
+        assert_eq!(read_to_string(repo.join("app.txt")).unwrap(), "v2 from worktree\n");
+        assert_eq!(read_to_string(repo.join("feature.txt")).unwrap(), "hello feature\n");
+
+        // 7. Delete thread with remove_worktree=true and verify worktree directory is removed
+        delete_thread(&thread.id, true).unwrap();
+        assert!(!wt_dir.exists(), "worktree directory should be removed on delete_thread");
+        assert!(list_threads(Some(&project.id)).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

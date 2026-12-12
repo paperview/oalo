@@ -170,7 +170,32 @@ impl Default for SidecarManager {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_OALO_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub struct TestOaloHomeGuard;
+
+#[cfg(test)]
+impl Drop for TestOaloHomeGuard {
+    fn drop(&mut self) {
+        TEST_OALO_HOME.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+pub fn with_test_oalo_home(path: PathBuf) -> TestOaloHomeGuard {
+    TEST_OALO_HOME.with(|c| *c.borrow_mut() = Some(path));
+    TestOaloHomeGuard
+}
+
 pub fn oalo_home_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_OALO_HOME.with(|c| c.borrow().clone()) {
+        return p;
+    }
     std::env::var("OALO_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".oalo"))

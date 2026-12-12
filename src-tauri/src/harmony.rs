@@ -1,4 +1,4 @@
-use crate::llama::desktop_dir;
+use crate::llama::{desktop_dir, oalo_bin_dir};
 use crate::providers::{augmented_path, cli_token_for_llm_base_url, find_binary};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -207,33 +207,53 @@ pub fn save_squad_config(cfg: HarmonySquadConfig) -> Result<HarmonySquadConfig, 
     Ok(cfg)
 }
 
-/// Set or clear an individual task's assigned model/route in `.oalo/coord.db`.
-/// Format stored in `tasks.model`:
-/// - `""` / None: use squad default executor
-/// - `"cli:claude"`, `"cli:codex"`, `"cli:opencode"`
-/// - `"local|<base_url>|<model_id>"`
+fn task_models_path(repo_path: &str) -> PathBuf {
+    PathBuf::from(repo_path)
+        .join(".oalo")
+        .join("harmony-task-models.json")
+}
+
+/// Set or clear an individual task's assigned model/route.
+/// Stored in `<repo>/.oalo/harmony-task-models.json` (keyed by task ID) while keeping
+/// `tasks.model = NULL` in `.oalo/coord.db` so `oalo-coord` always delegates execution to our
+/// squad worker script instead of mis-parsing colons in `local|http://...` or `cli:...`.
 pub fn set_task_model(repo_path: &str, task_id: i64, model_spec: Option<String>) -> Result<(), String> {
     let db = PathBuf::from(repo_path).join(".oalo").join("coord.db");
     if !db.exists() {
         return Err("No Harmony board initialized in this repository".to_string());
     }
+    let path = task_models_path(repo_path);
+    let mut map: HashMap<String, String> = read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let trimmed = model_spec.unwrap_or_default().trim().to_string();
+    if trimmed.is_empty() {
+        map.remove(&task_id.to_string());
+    } else {
+        map.insert(task_id.to_string(), trimmed);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    write(&path, body).map_err(|e| format!("Failed saving task model override: {e}"))?;
+
+    // Clear `tasks.model` in SQLite so `oalo-coord up` never tries to parse `http://` as a harness spec.
     let py = r#"
 import sqlite3, sys, time
 conn = sqlite3.connect(sys.argv[1], timeout=5.0)
 cur = conn.cursor()
 tid = int(sys.argv[2])
-val = sys.argv[3].strip() or None
 cols = {r[1] for r in cur.execute("PRAGMA table_info(tasks)").fetchall()}
-if "model" not in cols:
-    cur.execute("ALTER TABLE tasks ADD COLUMN model TEXT")
-cur.execute("UPDATE tasks SET model = ?, updated_at = ? WHERE id = ?", (val, int(time.time() * 1000), tid))
-conn.commit()
+if "model" in cols:
+    cur.execute("UPDATE tasks SET model = NULL, updated_at = ? WHERE id = ?", (int(time.time() * 1000), tid))
+    conn.commit()
 conn.close()
 "#;
     let py_bin = find_binary("python3").unwrap_or_else(|| "python3".to_string());
-    let spec_str = model_spec.unwrap_or_default();
     let out = Command::new(py_bin)
-        .args(["-c", py, &db.to_string_lossy(), &task_id.to_string(), &spec_str])
+        .args(["-c", py, &db.to_string_lossy(), &task_id.to_string()])
         .env("PATH", augmented_path())
         .output()
         .map_err(|e| format!("Failed updating task model: {e}"))?;
@@ -245,6 +265,8 @@ conn.close()
 }
 
 /// Read the local `.oalo/coord.db` SQLite board safely using Python's stdlib sqlite3.
+/// Supports both the native `oalo-coord` v3 schema (`plan`, `write_sets`, `task_deps`)
+/// and legacy/custom schemas (`meta`, `tasks.writes`, `tasks.waits_on`).
 pub fn read_harmony_board(repo_path: &str, running: bool) -> HarmonyBoardState {
     let db = PathBuf::from(repo_path).join(".oalo").join("coord.db");
     if !db.exists() {
@@ -259,8 +281,18 @@ pub fn read_harmony_board(repo_path: &str, running: bool) -> HarmonyBoardState {
     }
 
     let py = r#"
-import json, sqlite3, sys
+import json, pathlib, sqlite3, sys
 db_path = sys.argv[1]
+models_path = pathlib.Path(sys.argv[2])
+task_model_overrides = {}
+if models_path.is_file():
+    try:
+        raw = json.loads(models_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            task_model_overrides = {str(k): str(v).strip() for k, v in raw.items() if str(v).strip()}
+    except Exception:
+        pass
+
 conn = sqlite3.connect(db_path, timeout=3.0)
 conn.row_factory = sqlite3.Row
 cur = conn.cursor()
@@ -279,25 +311,57 @@ try:
 except Exception:
     pass
 
+plan_design = meta.get("design")
+plan_approved_at = None
+plan_cols = cols("plan")
+if plan_cols:
+    try:
+        pr = cur.execute("SELECT * FROM plan WHERE id = 1").fetchone()
+        if pr:
+            if "design" in plan_cols and pr["design"]:
+                plan_design = pr["design"]
+            if "approved_at" in plan_cols and pr["approved_at"]:
+                plan_approved_at = pr["approved_at"]
+    except Exception:
+        pass
+
+write_sets_map = {}
+if cols("write_sets"):
+    try:
+        for r in cur.execute("SELECT task_id, glob FROM write_sets WHERE released_at IS NULL ORDER BY task_id, glob").fetchall():
+            write_sets_map.setdefault(int(r["task_id"]), []).append(str(r["glob"]))
+    except Exception:
+        pass
+
+deps_map = {}
+if cols("task_deps"):
+    try:
+        for r in cur.execute("SELECT task_id, needs_task_id FROM task_deps ORDER BY task_id, needs_task_id").fetchall():
+            deps_map.setdefault(int(r["task_id"]), []).append(int(r["needs_task_id"]))
+    except Exception:
+        pass
+
 tasks = []
 if task_cols:
     for r in cur.execute("SELECT * FROM tasks ORDER BY id ASC").fetchall():
-        waits = []
-        for col in ("waits_on", "depends_on"):
-            if col in task_cols and r[col]:
-                try:
-                    parsed = json.loads(r[col])
-                    if isinstance(parsed, list):
-                        waits = [int(x) for x in parsed if str(x).isdigit()]
-                except Exception:
-                    pass
+        tid = int(r["id"])
+        waits = list(deps_map.get(tid, []))
+        if not waits:
+            for col in ("waits_on", "depends_on"):
+                if col in task_cols and r[col]:
+                    try:
+                        parsed = json.loads(r[col])
+                        if isinstance(parsed, list):
+                            waits = [int(x) for x in parsed if str(x).isdigit()]
+                    except Exception:
+                        pass
         fb = None
         for col in ("feedback", "blocked_reason", "merge_detail"):
             if col in task_cols and r[col]:
                 fb = str(r[col])[:400]
                 break
-        writes = []
-        if "writes" in task_cols and r["writes"]:
+        writes = list(write_sets_map.get(tid, []))
+        if not writes and "writes" in task_cols and r["writes"]:
             try:
                 pw = json.loads(r["writes"])
                 if isinstance(pw, list):
@@ -305,13 +369,15 @@ if task_cols:
             except Exception:
                 pass
         spec_txt = str(r["spec"]) if "spec" in task_cols and r["spec"] else ""
-        is_ro = ("writes" in task_cols and r["writes"] is not None and len(writes) == 0) or ("[read_only]" in spec_txt.lower())
+        is_ro = ("[read_only]" in spec_txt.lower()) or ("writes" in task_cols and r["writes"] is not None and len(writes) == 0)
+        db_model = str(r["model"]).strip() if "model" in task_cols and r["model"] else None
+        effective_model = task_model_overrides.get(str(tid)) or db_model
         tasks.append({
-            "id": int(r["id"]),
-            "slug": str(r["slug"]) if "slug" in task_cols and r["slug"] else f"task-{r['id']}",
-            "title": str(r["title"]) if "title" in task_cols and r["title"] else f"Task #{r['id']}",
+            "id": tid,
+            "slug": str(r["slug"]) if "slug" in task_cols and r["slug"] else f"task-{tid}",
+            "title": str(r["title"]) if "title" in task_cols and r["title"] else f"Task #{tid}",
             "state": str(r["state"]) if "state" in task_cols and r["state"] else "draft",
-            "model": str(r["model"]) if "model" in task_cols and r["model"] else None,
+            "model": effective_model,
             "waits_on": waits,
             "writes": writes,
             "read_only": is_ro,
@@ -345,21 +411,29 @@ except Exception:
     pass
 
 has_draft = any(t["state"] == "draft" for t in tasks)
-plan_state = meta.get("plan_state") or ("draft" if has_draft else ("approved" if tasks else "empty"))
+if has_draft:
+    plan_state = "draft"
+elif plan_approved_at or meta.get("plan_state") == "approved":
+    plan_state = "approved"
+elif tasks:
+    plan_state = "approved"
+else:
+    plan_state = meta.get("plan_state") or "empty"
 conn.close()
 print(json.dumps({
     "initialized": True,
     "running": False,
     "plan_state": plan_state,
-    "design": meta.get("design"),
+    "design": plan_design,
     "tasks": tasks,
     "events": events,
 }))
 "#;
 
     let py_bin = find_binary("python3").unwrap_or_else(|| "python3".to_string());
+    let models_file = task_models_path(repo_path);
     if let Ok(out) = Command::new(py_bin)
-        .args(["-c", py, &db.to_string_lossy()])
+        .args(["-c", py, &db.to_string_lossy(), &models_file.to_string_lossy()])
         .env("PATH", augmented_path())
         .output()
     {
@@ -381,15 +455,68 @@ print(json.dumps({
     }
 }
 
-fn resolve_coord_bin() -> Result<String, String> {
+fn parse_coord_semver(filename: &str) -> Option<Vec<u64>> {
+    let ver = filename.strip_prefix("oalo-coord-")?;
+    if ver.is_empty() || ver.ends_with(".part") {
+        return None;
+    }
+    let parts: Option<Vec<u64>> = ver.split('.').map(|p| p.parse::<u64>().ok()).collect();
+    parts.filter(|v| !v.is_empty())
+}
+
+fn find_latest_versioned_coord_in(dir: &std::path::Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(Vec<u64>, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(ver) = parse_coord_semver(name) {
+            if best.as_ref().map(|(bv, _)| ver > *bv).unwrap_or(true) {
+                best = Some((ver, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub(crate) fn resolve_coord_bin(repo_path: Option<&str>) -> Result<String, String> {
+    if let Ok(explicit) = std::env::var("OALO_COORD_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Ok(p.to_string_lossy().to_string());
+        }
+    }
+    if let Some(rp) = repo_path {
+        let local_dir = PathBuf::from(rp).join(".oalo").join("bin");
+        if let Some(p) = find_latest_versioned_coord_in(&local_dir) {
+            return Ok(p.to_string_lossy().to_string());
+        }
+    }
     if let Some(b) = find_binary("oalo-coord") {
         return Ok(b);
+    }
+    let bin_dir = oalo_bin_dir();
+    if let Some(p) = find_latest_versioned_coord_in(&bin_dir) {
+        return Ok(p.to_string_lossy().to_string());
+    }
+    if let Some(home) = dirs::home_dir() {
+        let global_bin = home.join(".oalo").join("bin");
+        if global_bin != bin_dir {
+            if let Some(p) = find_latest_versioned_coord_in(&global_bin) {
+                return Ok(p.to_string_lossy().to_string());
+            }
+        }
     }
     Err("`oalo-coord` binary not found. Install via `oalo coord install` (or `npm i -g @oalo-ai/cli && oalo coord install`).".to_string())
 }
 
 pub fn init_harmony(repo_path: &str) -> Result<String, String> {
-    let bin = resolve_coord_bin()?;
+    let bin = resolve_coord_bin(Some(repo_path))?;
     let out = Command::new(&bin)
         .arg("init")
         .current_dir(repo_path)
@@ -409,17 +536,32 @@ pub fn approve_harmony_plan(repo_path: &str) -> Result<String, String> {
         return Err("No Harmony board initialized in this repository".to_string());
     }
     let py = r#"
-import sqlite3, sys, time
+import json, sqlite3, sys, time
 conn = sqlite3.connect(sys.argv[1], timeout=5.0)
 cur = conn.cursor()
 now_ms = int(time.time() * 1000)
+draft_ids = [r[0] for r in cur.execute("SELECT id FROM tasks WHERE state = 'draft'").fetchall()]
 cur.execute("UPDATE tasks SET state = 'ready', updated_at = ? WHERE state = 'draft'", (now_ms,))
+approved_count = cur.rowcount
+plan_cols = {r[1] for r in cur.execute("PRAGMA table_info(plan)").fetchall()}
+if plan_cols:
+    if "submitted" in plan_cols:
+        cur.execute("UPDATE plan SET approved_at = ?, submitted = NULL WHERE id = 1", (now_ms,))
+    elif "approved_at" in plan_cols:
+        cur.execute("UPDATE plan SET approved_at = ? WHERE id = 1", (now_ms,))
 try:
     cur.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('plan_state', 'approved')")
 except Exception:
     pass
+try:
+    cur.execute(
+        "INSERT INTO events (at, kind, task_id, priority, for_manager, payload) VALUES (?, 'plan_approved', NULL, 4, 0, ?)",
+        (now_ms, json.dumps({"tasks": draft_ids})),
+    )
+except Exception:
+    pass
 conn.commit()
-print(f"Approved {cur.rowcount} draft task(s)")
+print(f"Approved {approved_count} draft task(s)")
 conn.close()
 "#;
     let py_bin = find_binary("python3").unwrap_or_else(|| "python3".to_string());
@@ -508,33 +650,62 @@ def load_squad():
 def lookup_task_meta():
     if not task_id_raw.isdigit():
         return {}
+    tid = int(task_id_raw)
+    model_override = None
+    models_file = pathlib.Path(coord_root) / ".oalo" / "harmony-task-models.json"
+    if models_file.is_file():
+        try:
+            raw = json.loads(models_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                v = str(raw.get(str(tid)) or "").strip()
+                if v:
+                    model_override = v
+        except Exception:
+            pass
     db = pathlib.Path(coord_root) / ".oalo" / "coord.db"
     if not db.exists():
-        return {}
+        return {"model": model_override} if model_override else {}
     try:
         conn = sqlite3.connect(str(db), timeout=3.0)
         conn.row_factory = sqlite3.Row
         cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
-        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id_raw),)).fetchone()
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        ws_cols = {r[1] for r in conn.execute("PRAGMA table_info(write_sets)").fetchall()}
+        ws_rows = []
+        if ws_cols:
+            ws_rows = [
+                str(r["glob"]).strip()
+                for r in conn.execute(
+                    "SELECT glob FROM write_sets WHERE task_id = ? AND released_at IS NULL",
+                    (tid,),
+                ).fetchall()
+                if str(r["glob"]).strip()
+            ]
         conn.close()
         if not row:
-            return {}
+            return {"model": model_override} if model_override else {}
         writes = None
-        if "writes" in cols and row["writes"] is not None:
+        if ws_rows:
+            writes = ws_rows
+        elif "writes" in cols and row["writes"] is not None:
             try:
                 pw = json.loads(row["writes"])
                 if isinstance(pw, list):
                     writes = [str(x).strip() for x in pw if str(x).strip()]
             except Exception:
                 writes = None
+        spec_val = str(row["spec"]) if "spec" in cols and row["spec"] else ""
+        if writes is None and "[read_only]" in spec_val.lower():
+            writes = []
+        db_model = str(row["model"]).strip() if "model" in cols and row["model"] else None
         return {
             "slug": str(row["slug"]) if "slug" in cols and row["slug"] else f"task-{task_id_raw}",
-            "model": str(row["model"]).strip() if "model" in cols and row["model"] else None,
-            "spec": str(row["spec"]) if "spec" in cols and row["spec"] else "",
+            "model": model_override or db_model,
+            "spec": spec_val,
             "writes": writes,
         }
     except Exception:
-        return {}
+        return {"model": model_override} if model_override else {}
 
 SQUAD = load_squad()
 TASK_META = lookup_task_meta()
@@ -916,12 +1087,15 @@ def run_local_model_route(route):
             })
 
     if TASK_READONLY:
-        # Mechanically keep read-only seats clean & persist their notes for downstream writers
-        subprocess.run(["git", "checkout", "--", "."], cwd=cwd, check=False)
-        notes_dir = pathlib.Path(coord_root) / ".oalo" / "harness" / "notes"
-        notes_dir.mkdir(parents=True, exist_ok=True)
-        slug = TASK_META.get("slug") or f"task-{task_id_raw or 'ro'}"
-        (notes_dir / f"{slug}.md").write_text(final_text or "No notes.", encoding="utf-8")
+        # Mechanically keep read-only task worktrees clean & persist research notes for downstream writers.
+        # Avoid running `git checkout` during pre-merge critic reviews (`OALO_READONLY=1`), which inspect
+        # a temporary merge staging tree prepared by `oalo-coord`.
+        if not readonly:
+            subprocess.run(["git", "checkout", "--", "."], cwd=cwd, check=False)
+            notes_dir = pathlib.Path(coord_root) / ".oalo" / "harness" / "notes"
+            notes_dir.mkdir(parents=True, exist_ok=True)
+            slug = TASK_META.get("slug") or f"task-{task_id_raw or 'ro'}"
+            (notes_dir / f"{slug}.md").write_text(final_text or "No notes.", encoding="utf-8")
     else:
         bad_paths = check_owned_paths_diff()
         if bad_paths:
@@ -931,9 +1105,15 @@ def run_local_model_route(route):
         if st.stdout.strip():
             subprocess.run(["git", "add", "-A"], cwd=cwd, check=False)
             subprocess.run(["git", "reset", "-q", "HEAD", "--", ".oalo"], cwd=cwd, check=False)
+            git_env = dict(os.environ)
+            git_env.setdefault("GIT_AUTHOR_NAME", "oalo harmony worker")
+            git_env.setdefault("GIT_AUTHOR_EMAIL", "worker@oalo.local")
+            git_env.setdefault("GIT_COMMITTER_NAME", "oalo harmony worker")
+            git_env.setdefault("GIT_COMMITTER_EMAIL", "worker@oalo.local")
             subprocess.run(
                 ["git", "commit", "-m", f"harmony: task #{task_id_raw or 'local'} ({model})"],
                 cwd=cwd,
+                env=git_env,
                 check=False,
             )
 
@@ -956,6 +1136,33 @@ PY
     Ok(script_path)
 }
 
+/// Sync `.oalo/coord.json`'s `reviewer` setting with the desktop squad configuration.
+pub(crate) fn sync_coord_reviewer_config(
+    repo_path: &str,
+    reviewer_harness: Option<&str>,
+) -> Result<(), String> {
+    let cfg_path = PathBuf::from(repo_path).join(".oalo").join("coord.json");
+    if !cfg_path.is_file() {
+        return Ok(());
+    }
+    let raw = read_to_string(&cfg_path).map_err(|e| format!("Failed reading coord.json: {e}"))?;
+    let mut val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid coord.json: {e}"))?;
+    if let Some(obj) = val.as_object_mut() {
+        match reviewer_harness {
+            Some(spec) => {
+                obj.insert("reviewer".into(), Value::String(spec.to_string()));
+            }
+            None => {
+                obj.insert("reviewer".into(), Value::Null);
+            }
+        }
+    }
+    let body = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+    write(&cfg_path, body).map_err(|e| format!("Failed updating coord.json: {e}"))?;
+    Ok(())
+}
+
 pub fn start_harmony_up(
     app: AppHandle,
     registry: Arc<HarmonyRegistry>,
@@ -963,7 +1170,7 @@ pub fn start_harmony_up(
     workers: u8,
     publish_to_base: bool,
 ) -> Result<(), String> {
-    let bin = resolve_coord_bin()?;
+    let bin = resolve_coord_bin(Some(&repo_path))?;
     let db = PathBuf::from(&repo_path).join(".oalo").join("coord.db");
     if !db.exists() {
         let _ = init_harmony(&repo_path)?;
@@ -972,6 +1179,14 @@ pub fn start_harmony_up(
     let squad = load_squad_config();
     let worker_script = write_squad_worker_script()?;
     let harness_spec = format!("cmd:{}", worker_script.to_string_lossy());
+
+    // Configure independent pre-merge reviewer in `.oalo/coord.json` (which `oalo-coord` reads).
+    let reviewer_spec = if squad.reviewer.kind != "none" {
+        Some(harness_spec.as_str())
+    } else {
+        None
+    };
+    let _ = sync_coord_reviewer_config(&repo_path, reviewer_spec);
 
     registry.stop_repo(&repo_path);
 
@@ -982,12 +1197,10 @@ pub fn start_harmony_up(
         "--harness".to_string(),
         harness_spec,
     ];
-    if squad.reviewer.kind != "none" {
-        args.push("--reviewer".to_string());
-    }
     if publish_to_base {
-        args.push("--publish".to_string());
         args.push("--remote-gates".to_string());
+    } else {
+        args.push("--no-share".to_string());
     }
 
     let mut child = Command::new(&bin)
@@ -1048,7 +1261,115 @@ pub fn start_harmony_up(
     Ok(())
 }
 
-/// Plan a multi-agent Harmony DAG using the Squad's configured Architect
+/// Insert a JSON plan (`{"design": ..., "tasks": [{"slug","title","spec","writes","waits_on"}]}`)
+/// into `<repo>/.oalo/coord.db` using the native `oalo-coord` v3 schema (`plan`, `tasks`,
+/// `write_sets`, `task_deps`) while remaining compatible with legacy schemas.
+pub(crate) fn insert_plan_into_board(repo_path: &str, plan_val: &Value) -> Result<String, String> {
+    let db = PathBuf::from(repo_path).join(".oalo").join("coord.db");
+    if !db.exists() {
+        return Err("No Harmony board initialized in this repository".to_string());
+    }
+    let insert_py = r#"
+import json, sqlite3, sys, time
+db_path, plan_json = sys.argv[1], sys.argv[2]
+plan = json.loads(plan_json)
+conn = sqlite3.connect(db_path, timeout=5.0)
+cur = conn.cursor()
+
+def table_cols(name):
+    return {r[1] for r in cur.execute(f"PRAGMA table_info({name})").fetchall()}
+
+cols = table_cols("tasks")
+plan_cols = table_cols("plan")
+ws_cols = table_cols("write_sets")
+dep_cols = table_cols("task_deps")
+now_ms = int(time.time() * 1000)
+
+design_txt = str(plan["design"])[:4000] if plan.get("design") else None
+if design_txt:
+    try:
+        cur.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('design', ?)", (design_txt,))
+    except Exception:
+        pass
+
+id_map = {}
+submitted_ids = []
+for idx, t in enumerate(plan.get("tasks") or [], start=1):
+    slug = str(t.get("slug") or f"task-{idx}")[:48]
+    title = str(t.get("title") or slug)[:200]
+    raw_writes = t.get("writes") if isinstance(t.get("writes"), list) else ["**/*"]
+    clean_writes = [str(x).strip() for x in raw_writes if str(x).strip()]
+    spec = str(t.get("spec") or title)[:6000]
+    if isinstance(t.get("writes"), list) and len(clean_writes) == 0 and "[read_only]" not in spec.lower():
+        spec = "[read_only] " + spec
+    waits_raw = t.get("waits_on") if isinstance(t.get("waits_on"), list) else []
+    dep_ids = [id_map[int(w)] for w in waits_raw if str(w).isdigit() and int(w) in id_map]
+
+    # Leave `tasks.model = NULL` so `oalo-coord up --harness cmd:<worker>` routes through
+    # our squad dispatcher cleanly instead of parsing colons in `local|http://...`.
+    row_data = {
+        "slug": slug,
+        "title": title,
+        "spec": spec,
+        "provides": json.dumps(["done"]),
+        "state": "draft",
+        "model": None,
+        "writes": json.dumps(clean_writes),
+        "waits_on": json.dumps(dep_ids),
+        "created_at": now_ms,
+        "updated_at": now_ms,
+    }
+    present = [(k, v) for k, v in row_data.items() if k in cols]
+    col_names = ", ".join(k for k, _ in present)
+    placeholders = ", ".join("?" for _ in present)
+    cur.execute(f"INSERT INTO tasks ({col_names}) VALUES ({placeholders})", [v for _, v in present])
+    tid = cur.lastrowid
+    id_map[idx] = tid
+    submitted_ids.append(tid)
+
+    if ws_cols:
+        for glob in clean_writes:
+            cur.execute("INSERT OR IGNORE INTO write_sets (task_id, glob) VALUES (?, ?)", (tid, glob))
+    if dep_cols:
+        for need_id in dep_ids:
+            cur.execute(
+                "INSERT OR IGNORE INTO task_deps (task_id, needs_task_id, milestone) VALUES (?, ?, 'done')",
+                (tid, need_id),
+            )
+
+if plan_cols:
+    updates = []
+    params = []
+    if design_txt and "design" in plan_cols:
+        updates.append("design = ?")
+        params.append(design_txt)
+    if "submitted" in plan_cols:
+        updates.append("submitted = ?")
+        params.append(json.dumps(submitted_ids))
+    if "submitted_at" in plan_cols:
+        updates.append("submitted_at = ?")
+        params.append(now_ms)
+    if "approved_at" in plan_cols:
+        updates.append("approved_at = NULL")
+    if updates:
+        cur.execute(f"UPDATE plan SET {', '.join(updates)} WHERE id = 1", params)
+
+conn.commit()
+print(f"Drafted {len(id_map)} task(s) via local architect")
+conn.close()
+"#;
+    let py_bin = find_binary("python3").unwrap_or_else(|| "python3".to_string());
+    let out = Command::new(py_bin)
+        .args(["-c", insert_py, &db.to_string_lossy(), &plan_val.to_string()])
+        .env("PATH", augmented_path())
+        .output()
+        .map_err(|e| format!("Failed saving drafted tasks: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
 /// (either a local coding CLI OR a local OpenAI-compatible GGUF/Ollama model!).
 pub async fn plan_harmony_with_squad(
     app: AppHandle,
@@ -1195,74 +1516,10 @@ pub async fn plan_harmony_with_squad(
             .and_then(|v| v.as_array())
             .ok_or_else(|| "Plan JSON missing `tasks` array".to_string())?;
 
-        let coord_bin = resolve_coord_bin()?;
-        let default_exec_model = if squad.executor.kind == "local" {
-            format!(
-                "local|{}|{}",
-                squad.executor.base_url.as_deref().unwrap_or("http://127.0.0.1:8080/v1"),
-                squad.executor.model.as_deref().unwrap_or("")
-            )
-        } else {
-            format!("cli:{}", squad.executor.provider)
-        };
-
-        // Insert tasks into .oalo/coord.db via python sqlite3 (compatible with coord schema)
-        let db = PathBuf::from(&repo_path).join(".oalo").join("coord.db");
-        let insert_py = r#"
-import json, sqlite3, sys, time
-db_path, plan_json, default_model = sys.argv[1], sys.argv[2], sys.argv[3]
-plan = json.loads(plan_json)
-conn = sqlite3.connect(db_path, timeout=5.0)
-cur = conn.cursor()
-cols = {r[1] for r in cur.execute("PRAGMA table_info(tasks)").fetchall()}
-if "model" not in cols:
-    cur.execute("ALTER TABLE tasks ADD COLUMN model TEXT")
-now_ms = int(time.time() * 1000)
-if plan.get("design"):
-    try:
-        cur.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('design', ?)", (str(plan["design"])[:4000],))
-    except Exception:
-        pass
-id_map = {}
-for idx, t in enumerate(plan.get("tasks") or [], start=1):
-    slug = str(t.get("slug") or f"task-{idx}")[:48]
-    title = str(t.get("title") or slug)[:200]
-    spec = str(t.get("spec") or title)[:6000]
-    writes = json.dumps(t.get("writes") if isinstance(t.get("writes"), list) else ["**/*"])
-    waits_raw = t.get("waits_on") if isinstance(t.get("waits_on"), list) else []
-    waits = json.dumps([id_map[int(w)] for w in waits_raw if str(w).isdigit() and int(w) in id_map])
-    # Insert using only existing columns
-    row_data = {
-        "slug": slug, "title": title, "spec": spec, "state": "draft",
-        "model": default_model, "writes": writes, "waits_on": waits,
-        "created_at": now_ms, "updated_at": now_ms,
-    }
-    present = [(k, v) for k, v in row_data.items() if k in cols]
-    col_names = ", ".join(k for k, _ in present)
-    placeholders = ", ".join("?" for _ in present)
-    cur.execute(f"INSERT INTO tasks ({col_names}) VALUES ({placeholders})", [v for _, v in present])
-    id_map[idx] = cur.lastrowid
-conn.commit()
-print(f"Drafted {len(id_map)} task(s) via local architect")
-conn.close()
-"#;
-        let py_bin = find_binary("python3").unwrap_or_else(|| "python3".to_string());
-        let out = Command::new(py_bin)
-            .args([
-                "-c",
-                insert_py,
-                &db.to_string_lossy(),
-                &plan_val.to_string(),
-                &default_exec_model,
-            ])
-            .env("PATH", augmented_path())
-            .output()
-            .map_err(|e| format!("Failed saving drafted tasks: {e}"))?;
-        let msg = if out.status.success() {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        } else {
-            // Fallback message if coord_bin exists
-            format!("Failed inserting tasks ({coord_bin}): {}", String::from_utf8_lossy(&out.stderr))
+        let insert_res = insert_plan_into_board(&repo_path, &plan_val);
+        let (ok, msg) = match insert_res {
+            Ok(m) => (true, m),
+            Err(e) => (false, format!("Failed inserting tasks: {e}")),
         };
         let _ = app.emit(
             "harmony:log",
@@ -1275,7 +1532,7 @@ conn.close()
             "harmony:exit",
             HarmonyExitEvent {
                 repo_path,
-                exit_code: if out.status.success() { 0 } else { 1 },
+                exit_code: if ok { 0 } else { 1 },
             },
         );
         return Ok(());
@@ -1811,6 +2068,596 @@ mod tests {
         assert!(rendered.contains("ASSIGNED ROLE SKILL (design-tokens)"));
         assert!(rendered.contains("Use OKLCH tokens."));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_highest_semver_versioned_coord_binary() {
+        let dir = std::env::temp_dir().join(format!("oalo_coord_bin_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "oalo-coord-0.9.0",
+            "oalo-coord-0.10.2",
+            "oalo-coord-0.10.12",
+            "oalo-coord-0.10.9",
+            "oalo-coord-0.11.0.part",
+            "other-bin",
+        ] {
+            std::fs::write(dir.join(name), b"bin").unwrap();
+        }
+        let best = find_latest_versioned_coord_in(&dir).unwrap();
+        assert_eq!(best.file_name().unwrap().to_string_lossy(), "oalo-coord-0.10.12");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn git_ok(cwd: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("PATH", augmented_path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn init_harmony_test_repo(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("oalo_harmony_e2e_{name}_{}", uuid::Uuid::new_v4()));
+        let oalo_home = root.join("oalo_home");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&oalo_home).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join(".oalo/skills/test-skill")).unwrap();
+
+        std::fs::write(
+            repo.join(".oalo/skills/test-skill/SKILL.md"),
+            "---\nname: Test Skill\ndescription: Contract verification skill\n---\nAlways verify contracts.",
+        )
+        .unwrap();
+        std::fs::write(repo.join("src/allowed.txt"), "initial\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), ".oalo/\n").unwrap();
+
+        git_ok(&repo, &["init", "-b", "main"]);
+        git_ok(&repo, &["config", "user.name", "Oalo Test"]);
+        git_ok(&repo, &["config", "user.email", "test@oalo.local"]);
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(&repo, &["commit", "-m", "Initial commit"]);
+        (root, oalo_home, repo)
+    }
+
+    fn create_v3_coord_db_if_missing(repo: &std::path::Path) {
+        let db = repo.join(".oalo/coord.db");
+        if db.exists() {
+            return;
+        }
+        std::fs::create_dir_all(repo.join(".oalo")).unwrap();
+        let py = r#"
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.executescript('''
+CREATE TABLE tasks (
+  id INTEGER PRIMARY KEY, slug TEXT NOT NULL, title TEXT NOT NULL, spec TEXT NOT NULL,
+  acceptance TEXT NOT NULL DEFAULT '[]', provides TEXT NOT NULL DEFAULT '[]',
+  signal_hints TEXT NOT NULL DEFAULT '{}', test_cmd TEXT, model TEXT, state TEXT NOT NULL,
+  claim_token TEXT, last_claim TEXT, claimed_at INTEGER, heartbeat_at INTEGER,
+  preferred_claim TEXT, preferred_until INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
+  reopen_count INTEGER NOT NULL DEFAULT 0, feedback TEXT, blocked_reason TEXT,
+  worktree TEXT, branch TEXT, base_commit TEXT, port_base INTEGER, report TEXT,
+  merge_state TEXT, merge_commit TEXT, merge_detail TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE task_deps (
+  task_id INTEGER NOT NULL, needs_task_id INTEGER NOT NULL,
+  milestone TEXT NOT NULL DEFAULT 'done', PRIMARY KEY (task_id, needs_task_id, milestone)
+);
+CREATE TABLE write_sets (
+  task_id INTEGER NOT NULL, glob TEXT NOT NULL, released_at INTEGER,
+  PRIMARY KEY (task_id, glob)
+);
+CREATE TABLE events (
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, task_id INTEGER,
+  priority INTEGER NOT NULL DEFAULT 4, for_manager INTEGER NOT NULL DEFAULT 1,
+  payload TEXT NOT NULL DEFAULT '{}', acked_at INTEGER
+);
+CREATE TABLE plan (
+  id INTEGER PRIMARY KEY CHECK (id = 1), design TEXT, approved_at INTEGER,
+  submitted TEXT, submitted_at INTEGER
+);
+INSERT INTO plan (id) VALUES (1);
+''')
+conn.commit()
+conn.close()
+"#;
+        let out = Command::new("python3")
+            .args(["-c", py, &db.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn spawn_mock_openai_server<F>(handler: F) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>)
+    where
+        F: Fn(Value) -> Value + Send + Sync + 'static,
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len: usize = 0;
+
+                        while let Ok(n) = stream.read(&mut chunk) {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in hdrs.lines() {
+                                        let lower = line.to_ascii_lowercase();
+                                        if let Some(v) = lower.strip_prefix("content-length:") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(he) = header_end {
+                                if buf.len() >= he + content_len {
+                                    break;
+                                }
+                            }
+                        }
+
+                        let body_bytes = header_end
+                            .map(|he| &buf[he..buf.len().min(he + content_len)])
+                            .unwrap_or(&[]);
+                        let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
+                        let resp_json = handler(req_json);
+                        let resp_body = resp_json.to_string();
+                        let http_resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(http_resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (format!("http://127.0.0.1:{}/v1", addr.port()), stop)
+    }
+
+    #[test]
+    fn real_squad_worker_enforces_readonly_owned_paths_verify_gate_and_skills() {
+        let (root, oalo_home, repo) = init_harmony_test_repo("worker_gates");
+        let _guard = crate::llama::with_test_oalo_home(oalo_home);
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // Initialize board (real oalo-coord if installed, otherwise exact v3 schema)
+        if init_harmony(&repo_str).is_err() {
+            create_v3_coord_db_if_missing(&repo);
+        }
+
+        // Insert a 2-task DAG using production insert_plan_into_board
+        let plan = json!({
+            "design": "Map files first, then update src/allowed.txt with verification.",
+            "tasks": [
+                {
+                    "slug": "research-map",
+                    "title": "Research repository layout",
+                    "spec": "Inspect files and summarize contract.",
+                    "writes": [],
+                    "waits_on": []
+                },
+                {
+                    "slug": "update-allowed",
+                    "title": "Update allowed file",
+                    "spec": "Write OK_FROM_WORKER into src/allowed.txt [verify: grep -q OK_FROM_WORKER src/allowed.txt]",
+                    "writes": ["src/allowed.txt"],
+                    "waits_on": [1]
+                }
+            ]
+        });
+        insert_plan_into_board(&repo_str, &plan).unwrap();
+
+        let board_draft = read_harmony_board(&repo_str, false);
+        assert!(board_draft.initialized);
+        assert_eq!(board_draft.plan_state, "draft");
+        assert!(board_draft.design.as_deref().unwrap_or("").contains("src/allowed.txt"));
+        assert_eq!(board_draft.tasks.len(), 2);
+        assert!(board_draft.tasks[0].read_only);
+        assert!(board_draft.tasks[0].writes.is_empty());
+        assert!(!board_draft.tasks[1].read_only);
+        assert_eq!(board_draft.tasks[1].writes, vec!["src/allowed.txt".to_string()]);
+        assert_eq!(board_draft.tasks[1].waits_on, vec![board_draft.tasks[0].id]);
+
+        // Set per-task model override and verify board reads it cleanly
+        let captured_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_bg = captured_prompts.clone();
+        let (base_url, stop) = spawn_mock_openai_server(move |req| {
+            let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+            let sys = msgs
+                .first()
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_string();
+            captured_bg.lock().unwrap().push(sys.clone());
+            let tool_msgs: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "tool").collect();
+
+            if sys.contains("READ-ONLY SEAT") {
+                if tool_msgs.is_empty() {
+                    // Attempt an illegal write in a read-only seat
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_ro_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_file",
+                                        "arguments": json!({"path": "src/should_not_exist.txt", "content": "illegal"}).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else {
+                    let tool_reply = tool_msgs[0]["content"].as_str().unwrap_or("");
+                    assert!(
+                        tool_reply.contains("mechanically disabled in read-only seats"),
+                        "expected read-only refusal, got: {tool_reply}"
+                    );
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Research findings: src/allowed.txt is the sole contract target."
+                            }
+                        }]
+                    })
+                }
+            } else {
+                // Writer task: step 1 tries forbidden file, step 2 writes allowed file, step 3 finishes
+                if tool_msgs.is_empty() {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_w_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_file",
+                                        "arguments": json!({"path": "src/forbidden.txt", "content": "nope"}).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else if tool_msgs.len() == 1 {
+                    let tool_reply = tool_msgs[0]["content"].as_str().unwrap_or("");
+                    assert!(
+                        tool_reply.contains("outside this task's owned_paths"),
+                        "expected owned_paths refusal, got: {tool_reply}"
+                    );
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_w_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_file",
+                                        "arguments": json!({"path": "src/allowed.txt", "content": "OK_FROM_WORKER\n"}).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Updated src/allowed.txt and verified."
+                            }
+                        }]
+                    })
+                }
+            }
+        });
+
+        let task2_override = format!("local|{base_url}|override-model");
+        set_task_model(&repo_str, board_draft.tasks[1].id, Some(task2_override.clone())).unwrap();
+        let board_after_model = read_harmony_board(&repo_str, false);
+        assert_eq!(board_after_model.tasks[1].model.as_deref(), Some(task2_override.as_str()));
+
+        // Approve plan and verify board transitions cleanly to approved/ready
+        approve_harmony_plan(&repo_str).unwrap();
+        let board_approved = read_harmony_board(&repo_str, false);
+        assert_eq!(board_approved.plan_state, "approved");
+        assert!(board_approved.tasks.iter().all(|t| t.state == "ready"));
+
+        // Save squad config assigning `test-skill` to executor
+        let mut squad = HarmonySquadConfig::default();
+        squad.executor = SquadMemberSpec {
+            kind: "local".into(),
+            provider: "oalo_runtime".into(),
+            model: Some("mock-local".into()),
+            base_url: Some(base_url.clone()),
+            skills: vec!["test-skill".into()],
+        };
+        save_squad_config(squad).unwrap();
+        let worker_script = write_squad_worker_script().unwrap();
+
+        // Execute Run A: Task 1 (Read-Only seat + Skill injection + research note persistence)
+        let out_a = Command::new(&worker_script)
+            .current_dir(&repo)
+            .env("PATH", augmented_path())
+            .env("OALO_CWD", &repo)
+            .env("OALO_COORD_ROOT", &repo)
+            .env("OALO_COORD_TASK_ID", board_approved.tasks[0].id.to_string())
+            .env("OALO_SQUAD_CONFIG_PATH", squad_config_path())
+            .env("OALO_PROMPT", "Research the repository.")
+            .output()
+            .unwrap();
+        assert!(
+            out_a.status.success(),
+            "Run A failed: stderr={}",
+            String::from_utf8_lossy(&out_a.stderr)
+        );
+        assert!(
+            !repo.join("src/should_not_exist.txt").exists(),
+            "Read-only seat must not create files"
+        );
+        let note_path = repo.join(".oalo/harness/notes/research-map.md");
+        assert!(note_path.is_file(), "Read-only seat must persist research note");
+        assert!(read_to_string(&note_path).unwrap().contains("sole contract target"));
+
+        // Execute Run B: Task 2 (Scoped writer + owned_paths block + verify_cmd evidence + commit)
+        let out_b = Command::new(&worker_script)
+            .current_dir(&repo)
+            .env("PATH", augmented_path())
+            .env("OALO_CWD", &repo)
+            .env("OALO_COORD_ROOT", &repo)
+            .env("OALO_COORD_TASK_ID", board_approved.tasks[1].id.to_string())
+            .env("OALO_SQUAD_CONFIG_PATH", squad_config_path())
+            .env("OALO_PROMPT", "Implement the contract in src/allowed.txt.")
+            .output()
+            .unwrap();
+        assert!(
+            out_b.status.success(),
+            "Run B failed: stderr={}",
+            String::from_utf8_lossy(&out_b.stderr)
+        );
+        assert!(!repo.join("src/forbidden.txt").exists(), "Forbidden file must never be created");
+        assert_eq!(read_to_string(repo.join("src/allowed.txt")).unwrap(), "OK_FROM_WORKER\n");
+
+        // Verify evidence log written by verify_cmd gate
+        let ev_path = repo.join(format!(".oalo/harness/evidence/task-{}.log", board_approved.tasks[1].id));
+        assert!(ev_path.is_file(), "Verification evidence log must exist");
+        let ev_txt = read_to_string(&ev_path).unwrap();
+        assert!(ev_txt.contains("exit=0"), "Evidence log should record exit=0: {ev_txt}");
+
+        // Verify skill & research note injection in system prompts received by mock server
+        let prompts = captured_prompts.lock().unwrap();
+        assert!(
+            prompts.iter().any(|p| p.contains("ASSIGNED ROLE SKILL (test-skill)") && p.contains("Always verify contracts.")),
+            "Skill content must be injected into worker system prompt"
+        );
+        assert!(
+            prompts.iter().any(|p| p.contains("RESEARCH NOTE (research-map)") && p.contains("sole contract target")),
+            "Downstream writer must receive persisted research note"
+        );
+
+        // Verify commit landed in git log
+        let last_commit = git_ok(&repo, &["log", "-1", "--pretty=%s"]);
+        assert!(last_commit.contains("harmony: task #2 (override-model)"));
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_oalo_coord_up_runs_full_dag_worktrees_reviewer_and_merge() {
+        let Ok(coord_bin) = resolve_coord_bin(None) else {
+            // Skip cleanly on CI runners where `oalo coord install` hasn't been run.
+            return;
+        };
+
+        let (root, oalo_home, repo) = init_harmony_test_repo("coord_up");
+        let _guard = crate::llama::with_test_oalo_home(oalo_home);
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // 1. Real `oalo-coord init`
+        init_harmony(&repo_str).unwrap();
+
+        // 2. Insert a real 2-stage DAG: read-only research -> scoped writer with verify gate
+        let plan = json!({
+            "design": "Research layout then create src/hello.txt via verified worker + critic review.",
+            "tasks": [
+                {
+                    "slug": "audit-layout",
+                    "title": "Audit repo layout",
+                    "spec": "Read-only research before building.",
+                    "writes": [],
+                    "waits_on": []
+                },
+                {
+                    "slug": "create-hello",
+                    "title": "Create src/hello.txt",
+                    "spec": "Create src/hello.txt with HARMONY_E2E_OK [verify: grep -q HARMONY_E2E_OK src/hello.txt]",
+                    "writes": ["src/hello.txt"],
+                    "waits_on": [1]
+                }
+            ]
+        });
+        insert_plan_into_board(&repo_str, &plan).unwrap();
+        approve_harmony_plan(&repo_str).unwrap();
+
+        // 3. Spin up local OpenAI mock server handling Research, Writer, AND Pre-Merge Critic Reviewer
+        let reviewer_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reviewer_called_bg = reviewer_called.clone();
+        let (base_url, stop) = spawn_mock_openai_server(move |req| {
+            let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+            let sys = msgs.first().and_then(|m| m["content"].as_str()).unwrap_or("");
+            let user = msgs.get(1).and_then(|m| m["content"].as_str()).unwrap_or("");
+            let tool_msgs: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "tool").collect();
+
+            if sys.contains("READ-ONLY SEAT") && (user.contains("Adversarial Critic") || user.contains("request_changes")) {
+                reviewer_called_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+                return json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "{\"verdict\": \"approve\", \"summary\": \"Clean scoped change verified.\", \"findings\": []}"
+                        }
+                    }]
+                });
+            }
+
+            if sys.contains("READ-ONLY SEAT") {
+                return json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Audit complete: ready to create src/hello.txt."
+                        }
+                    }]
+                });
+            }
+
+            // Writer task
+            if tool_msgs.is_empty() {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_create_hello",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json!({"path": "src/hello.txt", "content": "HARMONY_E2E_OK\n"}).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                })
+            } else {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Created src/hello.txt with HARMONY_E2E_OK."
+                        }
+                    }]
+                })
+            }
+        });
+
+        // 4. Configure squad (local executor + local pre-merge reviewer) and sync coord.json
+        let mut squad = HarmonySquadConfig::default();
+        squad.executor = SquadMemberSpec {
+            kind: "local".into(),
+            provider: "oalo_runtime".into(),
+            model: Some("mock-exec".into()),
+            base_url: Some(base_url.clone()),
+            skills: vec!["test-skill".into()],
+        };
+        squad.reviewer = SquadMemberSpec {
+            kind: "local".into(),
+            provider: "oalo_runtime".into(),
+            model: Some("mock-critic".into()),
+            base_url: Some(base_url.clone()),
+            skills: vec![],
+        };
+        save_squad_config(squad).unwrap();
+        let worker_script = write_squad_worker_script().unwrap();
+        let harness_spec = format!("cmd:{}", worker_script.to_string_lossy());
+        sync_coord_reviewer_config(&repo_str, Some(&harness_spec)).unwrap();
+
+        // 5. Run REAL `oalo-coord up` with isolated local worktrees!
+        let up_out = Command::new(&coord_bin)
+            .args([
+                "up",
+                "--workers",
+                "2",
+                "--harness",
+                &harness_spec,
+                "--no-share",
+            ])
+            .current_dir(&repo)
+            .env("PATH", augmented_path())
+            .env("OALO_COORD_ROOT", &repo)
+            .env("OALO_COORD_WORKTREES", "local")
+            .env("OALO_SQUAD_CONFIG_PATH", squad_config_path())
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&up_out.stdout);
+        let stderr = String::from_utf8_lossy(&up_out.stderr);
+        assert!(
+            up_out.status.success(),
+            "oalo-coord up failed (code {:?}):\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+            up_out.status.code()
+        );
+
+        // 6. Verify real file merged onto `main`, board tasks done/merged, and reviewer ran!
+        assert!(
+            repo.join("src/hello.txt").is_file(),
+            "src/hello.txt should be merged onto main!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        );
+        assert_eq!(
+            read_to_string(repo.join("src/hello.txt")).unwrap(),
+            "HARMONY_E2E_OK\n"
+        );
+        assert!(
+            reviewer_called.load(std::sync::atomic::Ordering::Relaxed),
+            "Independent pre-merge critic reviewer should have been invoked"
+        );
+
+        let final_board = read_harmony_board(&repo_str, false);
+        assert_eq!(final_board.tasks.len(), 2);
+        assert_eq!(final_board.tasks[0].state, "done");
+        assert_eq!(final_board.tasks[1].state, "done");
+        assert_eq!(final_board.tasks[1].merge_state.as_deref(), Some("merged"));
+        assert!(final_board.tasks[1].merge_commit.is_some());
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -55,17 +55,34 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Configure optional Apple signing env
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        env:
+          _CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          _CERT_PW: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          _IDENT: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          _ID: ${{ secrets.APPLE_ID }}
+          _PW: ${{ secrets.APPLE_PASSWORD }}
+          _TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$_CERT" ]; then
+            {
+              echo "APPLE_CERTIFICATE<<__OALO_CERT_EOF__"
+              printf '%s\n' "$_CERT"
+              echo "__OALO_CERT_EOF__"
+            } >> "$GITHUB_ENV"
+            [ -n "$_CERT_PW" ] && echo "APPLE_CERTIFICATE_PASSWORD=$_CERT_PW" >> "$GITHUB_ENV"
+            [ -n "$_IDENT" ] && echo "APPLE_SIGNING_IDENTITY=$_IDENT" >> "$GITHUB_ENV"
+            [ -n "$_ID" ] && echo "APPLE_ID=$_ID" >> "$GITHUB_ENV"
+            [ -n "$_PW" ] && echo "APPLE_PASSWORD=$_PW" >> "$GITHUB_ENV"
+            [ -n "$_TEAM" ] && echo "APPLE_TEAM_ID=$_TEAM" >> "$GITHUB_ENV"
+          fi
+
       - name: Build and attach Tauri release bundles
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Optional macOS signing & notarization (automatically active once secrets are added)
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tagName: v__VERSION__
           releaseName: "Oalo Desktop v__VERSION__"
