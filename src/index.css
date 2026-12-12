@@ -1,0 +1,267 @@
+@import "tailwindcss";
+
+/* ============================================================================
+ * Oalo Desktop Design Language
+ * Fusing Juice-1's editorial machined-obsidian craft with Oalo's brand DNA
+ * (Fraunces + Inter + IBM Plex Mono + Oalo Teal #0c9490 / #14b8a6).
+ * ========================================================================== */
+
+:root,
+:root.dark {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-window: #060708;
+  --bg-chrome-glass: rgba(8, 10, 11, 0.84);
+  --bg-canvas: #090a0c;
+  --bg-card: #111316;
+  --bg-surface-2: #171a1e;
+  --bg-surface-3: #1f2329;
+  --bg-bubble: #14171a;
+  --bg-code: #0e1013;
+  --bg-composer: rgba(20, 23, 27, 0.86);
+  --bg-think: #0c1212;
+
+  /* Warm Ivory Ink Hierarchy */
+  --ink-primary: #f5f5f2;
+  --ink-body: #c9cdd2;
+  --ink-secondary: #98a0a8;
+  --ink-muted: #6d747c;
+  --ink-faint: #4b5057;
+
+  /* Hairlines & Specular Edges */
+  --border-hairline: rgba(245, 245, 242, 0.08);
+  --border-strong: rgba(245, 245, 242, 0.16);
+  --border-specular: rgba(255, 255, 255, 0.055);
+  --border-think: rgba(46, 180, 154, 0.22);
+
+  /* Oalo Teal & Tactile Mint */
+  --teal-brand: #0c9490;
+  --teal-bright: #14b8a6;
+  --teal-eyebrow: #2eb49a;
+  --teal-code: #4ec9b0;
+  --teal-soft: rgba(20, 184, 166, 0.12);
+  --teal-border: rgba(46, 180, 154, 0.28);
+  --mint-btn: #44d8b9;
+  --mint-btn-hover: #5ae2c5;
+  --mint-ink: #05241c;
+
+  /* Semantic Status */
+  --status-ok: #3ec9a7;
+  --status-ok-bg: rgba(62, 201, 167, 0.11);
+  --status-ok-border: rgba(62, 201, 167, 0.28);
+  --status-warn: #f0b44c;
+  --status-warn-bg: rgba(240, 180, 76, 0.11);
+  --status-warn-border: rgba(240, 180, 76, 0.28);
+  --status-err: #e47070;
+  --status-err-bg: rgba(228, 112, 112, 0.12);
+  --status-err-border: rgba(228, 112, 112, 0.3);
+
+  /* Diff Colors */
+  --diff-add-bg: #132c22;
+  --diff-add-ink: #6cc98a;
+  --diff-del-bg: #2e1818;
+  --diff-del-ink: #e07a7a;
+
+  /* Ambient & Shadows */
+  --horizon-glow: rgba(12, 148, 144, 0.14);
+  --shadow-float:
+    0 14px 40px -10px rgba(0, 0, 0, 0.72),
+    0 2px 8px -2px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 var(--border-specular);
+  --shadow-popover:
+    0 20px 48px -12px rgba(0, 0, 0, 0.8),
+    0 0 0 1px var(--border-strong),
+    inset 0 1px 0 var(--border-specular);
+}
+
+:root.light {
+  color-scheme: light;
+
+  --bg-window: #f3f1ec;
+  --bg-chrome-glass: rgba(243, 241, 236, 0.86);
+  --bg-canvas: #faf9f6;
+  --bg-card: #ffffff;
+  --bg-surface-2: #efece6;
+  --bg-surface-3: #e5e1d8;
+  --bg-bubble: #f0ede7;
+  --bg-code: #f5f3ee;
+  --bg-composer: rgba(255, 255, 255, 0.9);
+  --bg-think: #eff7f6;
+
+  --ink-primary: #17181b;
+  --ink-body: #32363d;
+  --ink-secondary: #585f6a;
+  --ink-muted: #7b828e;
+  --ink-faint: #a1a7b2;
+
+  --border-hairline: rgba(23, 24, 27, 0.09);
+  --border-strong: rgba(23, 24, 27, 0.17);
+  --border-specular: rgba(255, 255, 255, 0.75);
+  --border-think: rgba(13, 148, 136, 0.24);
+
+  --teal-brand: #0c9490;
+  --teal-bright: #0d9488;
+  --teal-eyebrow: #0f766e;
+  --teal-code: #0f766e;
+  --teal-soft: rgba(13, 148, 136, 0.1);
+  --teal-border: rgba(13, 148, 136, 0.28);
+  --mint-btn: #0c9490;
+  --mint-btn-hover: #0a7e7a;
+  --mint-ink: #ffffff;
+
+  --status-ok: #059669;
+  --status-ok-bg: rgba(5, 150, 105, 0.1);
+  --status-ok-border: rgba(5, 150, 105, 0.26);
+  --status-warn: #b45309;
+  --status-warn-bg: rgba(180, 83, 9, 0.1);
+  --status-warn-border: rgba(180, 83, 9, 0.26);
+  --status-err: #c81e1e;
+  --status-err-bg: rgba(200, 30, 30, 0.09);
+  --status-err-border: rgba(200, 30, 30, 0.26);
+
+  --diff-add-bg: #e6f6ec;
+  --diff-add-ink: #166534;
+  --diff-del-bg: #fdecec;
+  --diff-del-ink: #991b1b;
+
+  --horizon-glow: rgba(12, 148, 144, 0.08);
+  --shadow-float:
+    0 12px 32px -10px rgba(23, 24, 27, 0.13),
+    0 0 0 1px var(--border-hairline);
+  --shadow-popover:
+    0 18px 44px -12px rgba(23, 24, 27, 0.16),
+    0 0 0 1px var(--border-strong);
+}
+
+@theme inline {
+  --color-window: var(--bg-window);
+  --color-canvas: var(--bg-canvas);
+  --color-card: var(--bg-card);
+  --color-surface-2: var(--bg-surface-2);
+  --color-surface-3: var(--bg-surface-3);
+  --color-bubble: var(--bg-bubble);
+  --color-code: var(--bg-code);
+  --color-think: var(--bg-think);
+
+  --color-ink: var(--ink-primary);
+  --color-ink-body: var(--ink-body);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-faint: var(--ink-faint);
+
+  --color-hairline: var(--border-hairline);
+  --color-hairline-strong: var(--border-strong);
+
+  --color-teal-brand: var(--teal-brand);
+  --color-teal-bright: var(--teal-bright);
+  --color-teal-eyebrow: var(--teal-eyebrow);
+  --color-teal-code: var(--teal-code);
+  --color-mint: var(--mint-btn);
+  --color-mint-ink: var(--mint-ink);
+
+  --color-ok: var(--status-ok);
+  --color-warn: var(--status-warn);
+  --color-err: var(--status-err);
+
+  --font-serif: "Fraunces", Georgia, serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  background: var(--bg-canvas);
+  color: var(--ink-body);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+::selection {
+  background: rgba(12, 148, 144, 0.35);
+  color: var(--ink-primary);
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid rgba(20, 184, 166, 0.55);
+  outline-offset: 2px;
+}
+
+/* Subtle top ambient horizon glow on main reading surfaces */
+.oalo-horizon {
+  position: relative;
+}
+.oalo-horizon::before {
+  content: "";
+  position: absolute;
+  top: -110px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 660px;
+  height: 190px;
+  background: radial-gradient(ellipse at center, var(--horizon-glow) 0%, transparent 72%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Tactile animations */
+@keyframes oaloFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.oalo-fade-in {
+  animation: oaloFadeIn 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes dotPulse {
+  0%, 80%, 100% {
+    opacity: 0.25;
+  }
+  40% {
+    opacity: 0.95;
+  }
+}
+
+.oalo-dot-1 { animation: dotPulse 1.3s ease-in-out infinite; }
+.oalo-dot-2 { animation: dotPulse 1.3s ease-in-out 0.18s infinite; }
+.oalo-dot-3 { animation: dotPulse 1.3s ease-in-out 0.36s infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(152, 160, 168, 0.2);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(152, 160, 168, 0.36);
+}

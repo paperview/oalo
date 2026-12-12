@@ -1,0 +1,19 @@
+# Dependencies & builds
+node_modules/
+dist
+test-results
+playwright-report/
+src-tauri/target/
+src-tauri/gen/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Local runtime & secrets
+.env
+.env.local
+*.log
