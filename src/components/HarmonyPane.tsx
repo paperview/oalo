@@ -10,6 +10,7 @@ import {
   Layers,
   ListTree,
   Lock,
+  Palette,
   Play,
   RefreshCw,
   Rocket,
@@ -50,6 +51,7 @@ import {
   type ProjectRecord,
   type SquadMemberSpec,
 } from "../lib/tauri";
+import { analyzeVisualDesignGoal, type VisualDesignAnalysis } from "../lib/assistantActions";
 
 interface HarmonyPaneProps {
   project: ProjectRecord;
@@ -58,10 +60,19 @@ interface HarmonyPaneProps {
   clis: LocalCliTool[];
   baseModels?: BaseModelCatalog | null;
   defaultVerifyCmd?: string | null;
+  hasDesignSystem?: boolean;
+  designSystemName?: string | null;
   seedPrompt?: string | null;
   onConsumeSeedPrompt?: () => void;
   hasBase: boolean;
   onOpenBaseModal: () => void;
+  onOpenDesignHandoff?: (handoff: {
+    kind: "ui" | "scene3d";
+    prompt: string;
+    suggestions: string[];
+    source: "harmony";
+    returnPrompt: string;
+  }) => void;
 }
 
 interface LocalModelOption {
@@ -140,10 +151,13 @@ export function HarmonyPane({
   clis,
   baseModels,
   defaultVerifyCmd,
+  hasDesignSystem = false,
+  designSystemName = null,
   seedPrompt,
   onConsumeSeedPrompt,
   hasBase,
   onOpenBaseModal,
+  onOpenDesignHandoff,
 }: HarmonyPaneProps) {
   const [board, setBoard] = useState<HarmonyBoardState | null>(null);
   const [squad, setSquad] = useState<HarmonySquadConfig>({
@@ -166,6 +180,26 @@ export function HarmonyPane({
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [designGate, setDesignGate] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("oalo-harmony-design-gate");
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const [pendingDesignGate, setPendingDesignGate] = useState<{
+    prompt: string;
+    analysis: VisualDesignAnalysis;
+  } | null>(null);
+
+  const toggleDesignGate = (checked: boolean) => {
+    setDesignGate(checked);
+    if (!checked) setPendingDesignGate(null);
+    try {
+      localStorage.setItem("oalo-harmony-design-gate", String(checked));
+    } catch {}
+  };
 
   const baseModelOptions = useMemo<LocalModelOption[]>(() => {
     if (!baseModels || !baseModels.models?.length || !baseModels.server_url) return [];
@@ -400,8 +434,9 @@ export function HarmonyPane({
       ["failed", "needs_human", "blocked"].includes(t.state),
   );
 
-  const handlePlan = async () => {
-    if (!prompt.trim() || busy) return;
+  const runPlanNow = async (planPrompt: string) => {
+    if (!planPrompt.trim() || busy) return;
+    setPendingDesignGate(null);
     setBusy(true);
     setError(null);
     const archName =
@@ -411,7 +446,7 @@ export function HarmonyPane({
     setBanner(`Drafting multi-agent Harmony DAG via ${archName}…`);
     setSubTab("logs");
     try {
-      await planHarmony(project.path, prompt.trim());
+      await planHarmony(project.path, planPrompt.trim());
       setPrompt("");
       refreshBoard();
     } catch (e) {
@@ -419,6 +454,41 @@ export function HarmonyPane({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handlePlan = async () => {
+    const trimmed = prompt.trim();
+    if (!trimmed || busy) return;
+    if (designGate && onOpenDesignHandoff && !hasDesignSystem) {
+      const analysis = analyzeVisualDesignGoal(trimmed);
+      if (analysis.isVisual) {
+        setPendingDesignGate({ prompt: trimmed, analysis });
+        return;
+      }
+    }
+    await runPlanNow(trimmed);
+  };
+
+  const triggerDesignFirst = (overridePrompt?: string) => {
+    if (!onOpenDesignHandoff) return;
+    const basePrompt = (overridePrompt ?? prompt).trim() || `Design visual direction for ${project.name}`;
+    const analysis = analyzeVisualDesignGoal(basePrompt);
+    const suggestions =
+      analysis.suggestions.length > 0
+        ? analysis.suggestions
+        : [
+            `Clean minimal light UI for ${project.name}`,
+            `Obsidian dark instrument UI with teal accents for ${project.name}`,
+            `Warm editorial canvas layout for ${project.name}`,
+          ];
+    setPendingDesignGate(null);
+    onOpenDesignHandoff({
+      kind: analysis.kind,
+      prompt: overridePrompt?.trim() || basePrompt,
+      suggestions,
+      source: "harmony",
+      returnPrompt: prompt.trim() || basePrompt,
+    });
   };
 
   const handleApprove = async () => {
@@ -756,6 +826,25 @@ export function HarmonyPane({
           <span>Owned paths lock</span>
         </label>
 
+        <label
+          className="inline-flex items-center gap-1.5 text-ink-secondary hover:text-ink cursor-pointer"
+          title="Defer visual UI & 3D scene goals to Design Studio before drafting a Harmony build DAG"
+        >
+          <input
+            type="checkbox"
+            checked={designGate}
+            onChange={(e) => toggleDesignGate(e.target.checked)}
+            className="accent-teal-brand"
+          />
+          <Palette className="w-3 h-3 text-teal-eyebrow" />
+          <span>Design gate</span>
+          {hasDesignSystem && (
+            <span className="px-1.5 py-0.2 rounded bg-[var(--status-ok-bg)] border border-[var(--status-ok-border)] font-mono text-[9.5px] text-ok">
+              locked{designSystemName ? `: ${designSystemName}` : ""}
+            </span>
+          )}
+        </label>
+
         <div className="flex items-center gap-2 flex-1 min-w-[240px]">
           <label
             className="inline-flex items-center gap-1.5 text-ink-secondary hover:text-ink cursor-pointer shrink-0"
@@ -829,7 +918,71 @@ export function HarmonyPane({
             <Sparkles className="w-3.5 h-3.5" />
             Plan Wave
           </button>
+          {onOpenDesignHandoff && (
+            <button
+              type="button"
+              onClick={() => triggerDesignFirst()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-card hover:bg-surface-2 border border-hairline text-ink-secondary hover:text-ink text-xs font-medium transition-colors"
+              title="Explore 2D UI or 3D scene variations in Design Studio first, then return to Harmony"
+            >
+              <Palette className="w-3.5 h-3.5 text-teal-eyebrow" />
+              Design First
+            </button>
+          )}
         </div>
+
+        {pendingDesignGate && onOpenDesignHandoff && (
+          <div className="rounded-xl border border-[var(--teal-border)] bg-[var(--teal-soft)]/70 p-3 space-y-2 oalo-fade-in">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Palette className="w-4 h-4 text-teal-bright shrink-0" />
+                <span className="text-xs font-semibold text-ink">
+                  Design Gate: Lock a{" "}
+                  {pendingDesignGate.analysis.kind === "scene3d" ? "3D Scene" : "2D UI"} direction
+                  first?
+                </span>
+                <span className="px-1.5 py-0.2 rounded bg-card border border-hairline font-mono text-[9.5px] text-teal-eyebrow">
+                  {pendingDesignGate.analysis.kind === "scene3d"
+                    ? "3D Scene Canvas"
+                    : "2D UI Canvas"}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => triggerDesignFirst(pendingDesignGate.prompt)}
+                  className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-mint hover:bg-[var(--mint-btn-hover)] text-mint-ink text-[11px] font-semibold"
+                >
+                  Open in Design Studio
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runPlanNow(pendingDesignGate.prompt)}
+                  className="px-2.5 py-1 rounded-full bg-card hover:bg-surface-2 border border-hairline text-[11px] text-ink-secondary hover:text-ink"
+                >
+                  Skip Gate &amp; Plan Now
+                </button>
+              </div>
+            </div>
+            <p className="text-[11px] text-ink-secondary">
+              Pick a suggested direction to iterate variations on the infinite canvas, then lock the
+              winner into <code className="font-mono text-teal-eyebrow">.oalo/design/</code> so
+              every Harmony writer builds from the same visual contract:
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {pendingDesignGate.analysis.suggestions.map((sugg, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => triggerDesignFirst(sugg)}
+                  className="text-left px-2.5 py-1 rounded-lg bg-card hover:bg-surface-2 border border-hairline hover:border-[var(--teal-border)] text-[11px] text-ink-secondary hover:text-ink transition-colors"
+                >
+                  {sugg}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-3 text-[11px]">
           <div className="flex flex-wrap items-center gap-3.5">

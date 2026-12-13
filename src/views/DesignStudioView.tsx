@@ -78,8 +78,16 @@ interface DesignStudioViewProps {
     kind?: "ui" | "scene3d";
     prompt?: string;
     layer?: "all" | "lighting" | "environment" | "materials" | "entities";
+    suggestions?: string[];
+    source?: "chat" | "harmony";
+    returnPrompt?: string;
   } | null;
   onConsumeInitialSeed?: () => void;
+  onReturnFromHandoff?: (ret: {
+    source: "chat" | "harmony";
+    projectId: string | null;
+    prompt?: string;
+  }) => void;
   onOpenBaseModal: () => void;
   onGoToModels: () => void;
 }
@@ -106,6 +114,7 @@ export function DesignStudioView({
   baseModels,
   initialSeed,
   onConsumeInitialSeed,
+  onReturnFromHandoff,
   onOpenBaseModal,
   onGoToModels,
 }: DesignStudioViewProps) {
@@ -158,6 +167,13 @@ export function DesignStudioView({
 
   // Status feedback
   const [lockingId, setLockingId] = useState<string | null>(null);
+  const [handoff, setHandoff] = useState<{
+    source: "chat" | "harmony";
+    projectId: string | null;
+    returnPrompt?: string;
+    suggestions: string[];
+    lockedTitle?: string;
+  } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -281,6 +297,14 @@ export function DesignStudioView({
           const wantKind = initialSeed.kind || "ui";
           if (initialSeed.prompt) setPromptInput(initialSeed.prompt);
           if (initialSeed.layer) setSceneTargetLayer(initialSeed.layer);
+          if (initialSeed.source || (initialSeed.suggestions && initialSeed.suggestions.length > 0)) {
+            setHandoff({
+              source: initialSeed.source || "chat",
+              projectId: initialSeed.projectId ?? projs[0]?.id ?? null,
+              returnPrompt: initialSeed.returnPrompt || initialSeed.prompt,
+              suggestions: initialSeed.suggestions || [],
+            });
+          }
           const matching = sessList.find(
             (s) =>
               s.canvas_kind === wantKind &&
@@ -504,9 +528,9 @@ export function DesignStudioView({
     void persistSession({ ...activeSession, artboards: nextBoards });
   };
 
-  const handleGenerate = async (iterateParent?: DesignArtboardRecord) => {
+  const handleGenerate = async (iterateParent?: DesignArtboardRecord, overrideBrief?: string) => {
     if (!activeSession) return;
-    const brief = promptInput.trim();
+    const brief = (overrideBrief ?? promptInput).trim();
     if (!brief) {
       setErrorMsg("Describe what to design or iterate on first.");
       return;
@@ -670,6 +694,15 @@ export function DesignStudioView({
         project_id: targetProj.id,
         locked_artboard_id: art.id,
       });
+      setHandoff((prev) =>
+        prev
+          ? {
+              ...prev,
+              projectId: targetProj.id,
+              lockedTitle: art.title,
+            }
+          : prev,
+      );
       showToast(`Locked to ${targetProj.name} (${res.written_files.length} files written)`);
     } catch (e) {
       setErrorMsg(String(e));
@@ -906,6 +939,86 @@ export function DesignStudioView({
           </div>
         </aside>
       )}
+
+      {/* Main Infinite Canvas Column */}
+      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+        {/* Docked Design Handoff Banner (never overlaps artboards) */}
+        {handoff && (
+          <div className="px-4 py-2.5 border-b border-[var(--teal-border)] bg-[var(--teal-soft)]/70 backdrop-blur-xl text-[11.5px] space-y-2 shrink-0 z-30 oalo-fade-in">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Palette className="w-3.5 h-3.5 text-teal-bright shrink-0" />
+                <span className="font-semibold text-ink">
+                  {handoff.lockedTitle
+                    ? `Locked "${handoff.lockedTitle}" to repo`
+                    : handoff.source === "harmony"
+                      ? "Harmony Design Gate — iterate variations, then lock winner to repo"
+                      : "Design Canvas Handoff — iterate suggested directions & variations"}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onReturnFromHandoff && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ret = {
+                        source: handoff.source,
+                        projectId: handoff.projectId,
+                        prompt: handoff.lockedTitle
+                          ? `${handoff.returnPrompt || ""}\n\n[Locked Design System: "${handoff.lockedTitle}" in .oalo/design/DESIGN.md & theme.css — follow its tokens strictly]`.trim()
+                          : handoff.returnPrompt,
+                      };
+                      setHandoff(null);
+                      onReturnFromHandoff(ret);
+                    }}
+                    className={`px-3 py-1 rounded-full text-[11px] font-semibold transition-all ${
+                      handoff.lockedTitle
+                        ? "bg-mint hover:bg-[var(--mint-btn-hover)] text-mint-ink shadow-[0_2px_12px_rgba(68,216,185,0.3)]"
+                        : "bg-card hover:bg-surface-2 border border-hairline text-ink-secondary hover:text-ink"
+                    }`}
+                  >
+                    {handoff.source === "harmony"
+                      ? handoff.lockedTitle
+                        ? "Return to Harmony & Plan Build →"
+                        : "Back to Harmony"
+                      : handoff.lockedTitle
+                        ? "Back to Chat with Locked Design →"
+                        : "Back to Chat"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setHandoff(null)}
+                  className="p-1 text-ink-muted hover:text-ink"
+                  title="Dismiss handoff banner"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            {handoff.suggestions.length > 0 && !handoff.lockedTitle && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-mono uppercase tracking-[0.06em] text-ink-muted mr-1">
+                  Try variation:
+                </span>
+                {handoff.suggestions.map((sugg, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    disabled={activeGeneratingCount > 0}
+                    onClick={() => {
+                      setPromptInput(sugg);
+                      void handleGenerate(undefined, sugg);
+                    }}
+                    className="text-left px-2.5 py-1 rounded-lg bg-card hover:bg-surface-2 border border-hairline hover:border-[var(--teal-border)] text-[11px] text-ink-secondary hover:text-ink transition-colors disabled:opacity-45"
+                  >
+                    {sugg}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
       {/* Main Infinite Canvas Area */}
       <div
@@ -1535,6 +1648,7 @@ export function DesignStudioView({
             </div>
           </div>
         )}
+      </div>
       </div>
     </div>
   );

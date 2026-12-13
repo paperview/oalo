@@ -240,6 +240,23 @@ export function LocalChatView({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [samplerMenuOpen, setSamplerMenuOpen] = useState(false);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [designHandoffMode, setDesignHandoffMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("oalo-design-handoff");
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const toggleDesignHandoff = () => {
+    setDesignHandoffMode((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("oalo-design-handoff", String(next));
+      } catch {}
+      return next;
+    });
+  };
 
   // Connected Base Bots & Permissioned Knowledge Graph SSE state
   const [savedBotConns, setSavedBotConns] = useState<PublicBotConnection[]>([]);
@@ -702,6 +719,7 @@ export function LocalChatView({
       baseSystemPrompt: updatedSession.system_prompt,
       workspacePreamble,
       activeAppName: activeProject?.name || null,
+      designHandoffMode,
     });
 
     const apiMessages: Array<{ role: string; content: string }> = [
@@ -1181,37 +1199,70 @@ export function LocalChatView({
                                             : act.type === "plan_harmony"
                                               ? "Harmony Squad"
                                               : "Oalo Base";
+                                    const hasSuggestions =
+                                      (act.type === "open_design" || act.type === "branch_3d") &&
+                                      act.suggestions &&
+                                      act.suggestions.length > 0;
                                     return (
-                                      <button
+                                      <div
                                         key={`${m.id}_act_${aIdx}`}
-                                        onClick={() => onExecuteAction(act, activeProjectId)}
-                                        className="w-full text-left rounded-xl border border-[var(--teal-border)] bg-card hover:bg-surface-2 px-3.5 py-2.5 flex items-center justify-between gap-3 shadow-[inset_0_1px_0_var(--border-specular)] transition-all group/act"
+                                        className="w-full rounded-xl border border-[var(--teal-border)] bg-card shadow-[inset_0_1px_0_var(--border-specular)] overflow-hidden"
                                       >
-                                        <div className="min-w-0 flex items-center gap-2.5">
-                                          <div className="w-8 h-8 rounded-lg bg-[var(--teal-soft)] border border-[var(--teal-border)] flex items-center justify-center shrink-0">
-                                            <Icon className="w-4 h-4 text-teal-bright" />
-                                          </div>
-                                          <div className="min-w-0">
-                                            <div className="flex items-center gap-2">
-                                              <span className="text-xs font-semibold text-ink truncate">
-                                                {act.title}
-                                              </span>
-                                              <span className="px-1.5 py-0.2 rounded bg-code border border-hairline font-mono text-[9.5px] text-teal-eyebrow shrink-0">
-                                                {badgeLabel}
-                                              </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => onExecuteAction(act, activeProjectId)}
+                                          className="w-full text-left hover:bg-surface-2 px-3.5 py-2.5 flex items-center justify-between gap-3 transition-all group/act"
+                                        >
+                                          <div className="min-w-0 flex items-center gap-2.5">
+                                            <div className="w-8 h-8 rounded-lg bg-[var(--teal-soft)] border border-[var(--teal-border)] flex items-center justify-center shrink-0">
+                                              <Icon className="w-4 h-4 text-teal-bright" />
                                             </div>
-                                            {(act.prompt || act.reason) && (
-                                              <div className="text-[11px] text-ink-muted truncate mt-0.5">
-                                                {act.prompt || act.reason}
+                                            <div className="min-w-0">
+                                              <div className="flex items-center gap-2">
+                                                <span className="text-xs font-semibold text-ink truncate">
+                                                  {act.title}
+                                                </span>
+                                                <span className="px-1.5 py-0.2 rounded bg-code border border-hairline font-mono text-[9.5px] text-teal-eyebrow shrink-0">
+                                                  {badgeLabel}
+                                                </span>
                                               </div>
-                                            )}
+                                              {(act.prompt || act.reason) && (
+                                                <div className="text-[11px] text-ink-muted truncate mt-0.5">
+                                                  {act.prompt || act.reason}
+                                                </div>
+                                              )}
+                                            </div>
                                           </div>
-                                        </div>
-                                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-mint group-hover/act:bg-[var(--mint-btn-hover)] text-mint-ink text-[11px] font-semibold shrink-0">
-                                          Open
-                                          <ArrowUpRight className="w-3 h-3" />
-                                        </span>
-                                      </button>
+                                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-mint group-hover/act:bg-[var(--mint-btn-hover)] text-mint-ink text-[11px] font-semibold shrink-0">
+                                            Open
+                                            <ArrowUpRight className="w-3 h-3" />
+                                          </span>
+                                        </button>
+                                        {hasSuggestions && (
+                                          <div className="px-3.5 pb-2.5 pt-1.5 border-t border-hairline/70 bg-surface-2/40 space-y-1.5">
+                                            <div className="text-[10px] font-mono uppercase tracking-[0.06em] text-ink-muted">
+                                              Iterate a suggested direction in Design Studio
+                                            </div>
+                                            <div className="flex flex-wrap gap-1.5">
+                                              {act.suggestions!.map((sugg, sIdx) => (
+                                                <button
+                                                  key={sIdx}
+                                                  type="button"
+                                                  onClick={() =>
+                                                    onExecuteAction(
+                                                      { ...act, prompt: sugg },
+                                                      activeProjectId,
+                                                    )
+                                                  }
+                                                  className="text-left px-2.5 py-1 rounded-lg bg-card hover:bg-[var(--teal-soft)] border border-hairline hover:border-[var(--teal-border)] text-[11px] text-ink-secondary hover:text-ink transition-colors"
+                                                >
+                                                  {sugg}
+                                                </button>
+                                              ))}
+                                            </div>
+                                          </div>
+                                        )}
+                                      </div>
                                     );
                                   })}
                                 </div>
@@ -1656,6 +1707,23 @@ export function LocalChatView({
                       </select>
                     </div>
                   )}
+
+                  {/* Design Canvas Handoff Toggle */}
+                  <button
+                    type="button"
+                    onClick={toggleDesignHandoff}
+                    className={`h-7 px-2.5 rounded-full border text-[11.5px] inline-flex items-center gap-1.5 transition-colors ${
+                      designHandoffMode
+                        ? "bg-[var(--teal-soft)] border-[var(--teal-border)] text-teal-eyebrow"
+                        : "bg-transparent hover:bg-surface-2 border-transparent hover:border-hairline text-ink-muted hover:text-ink"
+                    }`}
+                    title="Defer visual UI & 3D design questions to Design Studio with suggested directions"
+                  >
+                    <Palette className="w-3 h-3" />
+                    <span className="hidden sm:inline">
+                      {designHandoffMode ? "Design Canvas" : "Design Canvas: Off"}
+                    </span>
+                  </button>
 
                   {/* Upload / Import File to Base (CSV / JSON / PDF / Knowledge Graph) */}
                   {onOpenImportModal && (

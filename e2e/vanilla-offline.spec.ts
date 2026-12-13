@@ -146,4 +146,58 @@ test.describe("Oalo Desktop — Vanilla Offline Mode (No Base)", () => {
     await page.getByRole("button", { name: /\+ 3D Scene/i }).click();
     await expect(page.getByText(/3D Scene Lab|3D Core/i).first()).toBeVisible();
   });
+
+  test("Design Canvas Handoff & Harmony Design Gate round-trip (Chat & Harmony -> Design Studio -> Lock -> Return)", async ({
+    page,
+  }) => {
+    await installTauriMock(page, {
+      mode: "vanilla",
+      chatReplyChunks: [
+        "Here are two strong directions for your dashboard.\n\n",
+        '<oalo-action>{"type":"open_design","title":"Explore Telemetry UI","prompt":"Dark telemetry dashboard","suggestions":["Obsidian teal instrument UI","Editorial minimal light canvas"]}</oalo-action>',
+      ],
+    });
+
+    await page.goto("/");
+
+    // 1. Chat shows Design Canvas toggle active by default
+    await expect(page.getByRole("button", { name: /Design Canvas/i })).toBeVisible();
+
+    // 2. Ask a design question -> assistant renders clickable suggestion chips
+    const composer = page.locator("textarea").first();
+    await composer.fill("Design a telemetry dashboard for my app");
+    await composer.press("Enter");
+
+    await expect(page.getByText("Explore Telemetry UI")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Obsidian teal instrument UI" })).toBeVisible();
+
+    // 3. Click a suggestion chip -> opens Design Studio with Handoff banner & suggestions
+    await page.getByRole("button", { name: "Obsidian teal instrument UI" }).click();
+    await expect(page.getByText(/Design Canvas Handoff/i)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Editorial minimal light canvas" })).toBeVisible();
+
+    // 4. Switch to Workbench -> Harmony and verify Design Gate intercepts visual 3D goals
+    await page.getByRole("button", { name: /Harmony & Code/i }).click();
+    await page.getByRole("button", { name: /Harmony Squad/i }).first().click();
+
+    const harmonyInput = page.locator('input[placeholder*="Describe a feature or refactor"]');
+    await harmonyInput.fill("Build a 3D arena dashboard with custom lighting");
+    await page.getByRole("button", { name: /Plan Wave/i }).click();
+
+    // Design Gate pauses and offers 3D Scene Canvas + suggested directions
+    await expect(page.getByText(/Design Gate: Lock a 3D Scene direction first/i)).toBeVisible();
+    await expect(page.getByRole("button", { name: /Open in Design Studio/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Skip Gate & Plan Now/i })).toBeVisible();
+
+    // 5. Open in Design Studio -> Lock winner -> Return to Harmony with locked design prompt
+    await page.getByRole("button", { name: /Open in Design Studio/i }).click();
+    await expect(page.getByText(/Harmony Design Gate/i)).toBeVisible();
+
+    await page.getByRole("button", { name: /Lock/i }).first().click();
+    const returnBtn = page.getByRole("button", { name: /Return to Harmony & Plan Build/i });
+    await expect(returnBtn).toBeVisible();
+
+    await returnBtn.click();
+    await expect(harmonyInput).toHaveValue(/Locked Design System:/i);
+  });
 });

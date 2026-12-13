@@ -4,6 +4,7 @@ export interface TauriMockOptions {
   mode: "vanilla" | "base";
   runtimeInstalled?: boolean;
   ollamaCandidates?: boolean;
+  chatReplyChunks?: string[];
 }
 
 /**
@@ -374,7 +375,7 @@ export async function installTauriMock(page: Page, options: TauriMockOptions) {
           const req = args.request as any;
           const reqId = req.request_id;
           // Emit realistic <think>, fenced <oalo-action> (regression test for 'undefined'), and clean answer
-          const chunks = [
+          const chunks = opts.chatReplyChunks || [
             "<think>Checking local context cleanly.</think>\n\n",
             "Here is your clean local architecture:\n\n",
             "```json\n<oalo-action>{\"type\":\"open_design\",\"title\":\"Design Workout UI\",\"prompt\":\"Clean workout dashboard\"}</oalo-action>\n```\n\n",
@@ -524,6 +525,17 @@ export async function installTauriMock(page: Page, options: TauriMockOptions) {
             emit("design:done", { request_id: req.request_id, full_text: html });
           }, 25);
           return null;
+        }
+
+        case "design_lock_to_repo": {
+          return {
+            written_files: [
+              ".oalo/design/DESIGN.md",
+              ".oalo/design/tokens.json",
+              ".oalo/design/theme.css",
+              "CLAUDE.md",
+            ],
+          };
         }
 
         default:

@@ -67,6 +67,9 @@ export function App() {
     kind?: "ui" | "scene3d";
     prompt?: string;
     layer?: "all" | "lighting" | "environment" | "materials" | "entities";
+    suggestions?: string[];
+    source?: "chat" | "harmony";
+    returnPrompt?: string;
   } | null>(null);
   const [workbenchIntent, setWorkbenchIntent] = useState<{
     projectId?: string | null;
@@ -171,8 +174,10 @@ export function App() {
       if (action.type === "open_design") {
         setDesignSeed({
           projectId,
-          kind: "ui",
+          kind: action.kind || "ui",
           prompt: action.prompt || action.title,
+          suggestions: action.suggestions,
+          source: "chat",
         });
         setTab("design");
       } else if (action.type === "branch_3d") {
@@ -181,6 +186,8 @@ export function App() {
           kind: "scene3d",
           prompt: action.prompt || action.title,
           layer: action.layer || "all",
+          suggestions: action.suggestions,
+          source: "chat",
         });
         setTab("design");
       } else if (action.type === "start_thread") {
@@ -515,6 +522,18 @@ export function App() {
             baseModels={baseModels}
             initialSeed={designSeed}
             onConsumeInitialSeed={() => setDesignSeed(null)}
+            onReturnFromHandoff={(ret) => {
+              if (ret.source === "harmony") {
+                setWorkbenchIntent({
+                  projectId: ret.projectId,
+                  mode: "harmony",
+                  prompt: ret.prompt,
+                });
+                setTab("workbench");
+              } else {
+                setTab("chat");
+              }
+            }}
             onOpenBaseModal={() => setBaseModalOpen(true)}
             onGoToModels={() => setTab("models")}
           />
@@ -531,8 +550,15 @@ export function App() {
             initialIntent={workbenchIntent}
             onConsumeInitialIntent={() => setWorkbenchIntent(null)}
             onOpenBaseModal={() => setBaseModalOpen(true)}
-            onOpenDesignForProject={(projectId) => {
-              setDesignSeed({ projectId, kind: "ui" });
+            onOpenDesignForProject={(projectId, handoff) => {
+              setDesignSeed({
+                projectId,
+                kind: handoff?.kind || "ui",
+                prompt: handoff?.prompt,
+                suggestions: handoff?.suggestions,
+                source: handoff?.source,
+                returnPrompt: handoff?.returnPrompt,
+              });
               setTab("design");
             }}
           />

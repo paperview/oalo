@@ -57,7 +57,16 @@ interface WorkbenchViewProps {
   } | null;
   onConsumeInitialIntent?: () => void;
   onOpenBaseModal: () => void;
-  onOpenDesignForProject?: (projectId: string) => void;
+  onOpenDesignForProject?: (
+    projectId: string,
+    handoff?: {
+      kind?: "ui" | "scene3d";
+      prompt?: string;
+      suggestions?: string[];
+      source?: "chat" | "harmony";
+      returnPrompt?: string;
+    },
+  ) => void;
 }
 
 function remoteBadgeMeta(kind?: string): { label: string; cls: string } {
@@ -608,10 +617,17 @@ export function WorkbenchView({
             clis={clis}
             baseModels={baseModels}
             defaultVerifyCmd={selectedFp?.test_command || null}
+            hasDesignSystem={Boolean(selectedFp?.has_design_system)}
+            designSystemName={selectedFp?.design_system_name || null}
             seedPrompt={harmonySeedPrompt}
             onConsumeSeedPrompt={() => setHarmonySeedPrompt(null)}
             hasBase={hasBase}
             onOpenBaseModal={onOpenBaseModal}
+            onOpenDesignHandoff={
+              onOpenDesignForProject
+                ? (handoff) => onOpenDesignForProject(selectedProject.id, handoff)
+                : undefined
+            }
           />
         ) : mode === "thread" && selectedThread ? (
           <ThreadPane
