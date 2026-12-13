@@ -22,11 +22,6 @@ Free, open-source, and 100% offline out of the box — no account, API key, Olla
 
 Grab the latest pre-built installer for **macOS (Apple Silicon & Intel)**, **Windows**, or **Linux** from **[GitHub Releases](https://github.com/paperview/oalo/releases/latest)**.
 
-> **macOS note:** Preview builds are currently unsigned. If macOS Gatekeeper warns that the app can't be opened after dragging `Oalo.app` into `/Applications`, run:
-> ```bash
-> xattr -cr /Applications/Oalo.app
-> ```
-
 ---
 
 ## Build from Source
