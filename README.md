@@ -2,47 +2,45 @@
 
 **Local-first AI chat, 2D/3D Design Studio, and multi-squad coding workbench for macOS, Windows, and Linux.**
 
-- **Built-in Local AI Runtime (No Ollama or Homebrew Required):** One-click managed `llama-server` installer (`~/.oalo/runtime/llama/`) with `~/.oalo/models/` GGUF library, native context window (`--ctx-size 0` + `q8_0` KV cache), RAM-fit HuggingFace quantization picking, optional Ollama GGUF migrator, collapsible `<think>` reasoning, and live tok/s telemetry. Also auto-discovers existing `llama-server`, Ollama, LM Studio, and OpenAI-compatible servers.
-- **Local Design Studio (2D UI & 3D Scene Builder):** Generate 4 parallel visual directions on an infinite canvas, nudge OKLCH hues, palettes, fonts, and light/dark polarity live, pin elements, fork variations on git worktree branches, and merge the winner.
-- **Bring Your Own Coding CLIs (Worktree Threads):** Wrap Claude Code, OpenAI Codex, and OpenCode in isolated git worktrees with mid-thread provider switching, per-turn git checkpoints with 1-click rewind, inline diffs, embedded terminal + localhost preview, and 1-click Commit / Push & PR / Merge.
-- **Multi-Squad Oalo Harmony (`oalo-coord`):** Run ensembles of specialized squads (`Plan -> Build -> Verify` or `PR Review`) with user-selected **Skills** (`*/SKILL.md`) per role, mechanically enforced `read_only` seats and `owned_paths`, mandatory `verify_cmd` evidence gates, `.oalo/harness/rules.md` distillation, and mixed local + hosted models.
-- **Optional Upgrade to [Oalo Base](https://oalo.ai):** Works 100% offline with zero account required. Connect an Oalo Base anytime to serve your local GPU to your bots over one outbound connection (`Start Bridge` / `oalo serve`), chat with hosted Base models and Permissioned Knowledge Graphs, bulk-import CSV/JSON/PDF/folder data, or deploy any app live.
+Free, open-source, and 100% offline out of the box — no account, API key, Ollama, or Homebrew required.
+
+[Download Latest Release](https://github.com/paperview/oalo/releases/latest) · [Oalo Cloud / Base](https://oalo.ai)
+
+---
+
+## What's Inside
+
+- **Built-in Local AI Runtime** — One-click `llama.cpp` runtime installer with a local GGUF model library (`~/.oalo/models/`), native full context window support (`q8_0` KV cache), RAM-fit HuggingFace quantization picker, Ollama model migrator, collapsible `<think>` reasoning traces, and live tok/s telemetry. Also auto-connects to existing `llama-server`, Ollama, LM Studio, or any OpenAI-compatible server.
+- **2D UI & 3D Scene Design Studio** — Generate 4 parallel visual directions on an infinite canvas, tweak OKLCH palettes, typography, and light/dark polarity live, pin elements for targeted revisions, explore Three.js 3D scenes, and lock the winning design system directly into your repository (`DESIGN.md`, `tokens.json`, `theme.css`, `CLAUDE.md`).
+- **Isolated Worktree Coding Threads** — Run Claude Code, OpenAI Codex, OpenCode, or local models inside isolated git worktrees with mid-thread provider switching, automatic per-turn git checkpoints with 1-click rewind, inline diffs, embedded terminal, and 1-click Commit / Push / PR / Merge.
+- **Multi-Squad Harmony (`oalo-coord`)** — Orchestrate ensembles of specialized agent squads (`Research -> Build -> Verify` or read-only `PR Review`) with per-role **Skills** (`SKILL.md`), mechanically enforced `read_only` seats and disjoint `owned_paths`, mandatory verification gates, independent pre-merge review, and distilled repo guardrails.
+- **Optional [Oalo Base](https://oalo.ai) Connection** — Connect your Oalo Base anytime to serve your local GPU to your bots over a single outbound bridge (`oalo serve`), chat with hosted models and Permissioned Knowledge Graphs, bulk-import CSV/JSON/PDF/SQL/folder data, or deploy apps live.
+
+---
 
 ## Download
 
-Pre-built installers for macOS (Apple Silicon & Intel), Windows, and Linux are published on **GitHub Releases** whenever a `v*` tag is pushed.
+Grab the latest pre-built installer for **macOS (Apple Silicon & Intel)**, **Windows**, or **Linux** from **[GitHub Releases](https://github.com/paperview/oalo/releases/latest)**.
 
-> **macOS unsigned preview builds:** Until Apple Developer ID notarization secrets are configured on releases, macOS Gatekeeper may show *"Oalo is damaged and can't be opened"* for browser-downloaded `.dmg` builds. After dragging `Oalo.app` to `/Applications`, clear the quarantine attribute once:
+> **macOS note:** Preview builds are currently unsigned. If macOS Gatekeeper warns that the app can't be opened after dragging `Oalo.app` into `/Applications`, run:
 > ```bash
 > xattr -cr /Applications/Oalo.app
 > ```
-> Or build locally from source below.
+
+---
 
 ## Build from Source
 
-Prerequisites: **Node.js 20+** and **Rust (`rustup`)**.
+Requires **Node.js 20+** and **Rust (`rustup`)**.
 
 ```bash
-# Development mode (hot reload)
 npm install
-npm run tauri dev
-
-# Production installer (.dmg / .msi / .AppImage / .deb)
-npm run tauri build
+npm run tauri dev      # Run locally with hot reload
+npm run tauri build    # Build native installer (.dmg / .msi / .AppImage / .deb)
 ```
 
-## Release Automation
-
-Pushing a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) via `tauri-apps/tauri-action` to build and attach macOS, Windows, and Linux installers to a draft GitHub Release.
-
-To enable automatic Apple Developer ID signing and notarization on macOS releases, add these repository secrets in GitHub Settings → Secrets and variables → Actions:
-- `APPLE_CERTIFICATE` (base64-encoded Developer ID Application `.p12`)
-- `APPLE_CERTIFICATE_PASSWORD`
-- `APPLE_SIGNING_IDENTITY` (e.g. `Developer ID Application: Your Name (TEAMID)`)
-- `APPLE_ID`
-- `APPLE_PASSWORD` (Apple app-specific password)
-- `APPLE_TEAM_ID`
+---
 
 ## License
 
-MIT
+[MIT](LICENSE)

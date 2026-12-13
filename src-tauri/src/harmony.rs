@@ -1435,7 +1435,7 @@ pub async fn plan_harmony_with_squad(
                 Draft 2 to 6 focused writer tasks with strictly DISJOINT `writes` globs so parallel writers never collide. \
                 Include `[verify: <cmd>]` in each task spec if a check command applies.",
             _ => "PIPELINE MODE: MULTI-STAGE HARNESS PIPELINE (Research -> Build -> Clean-Context Verify/Review).\n\
-                Follow Pontiuz Harness Engineering strictly:\n\
+                Follow strict harness engineering discipline:\n\
                 - Stage 1 (Research, `writes: []`, `[read_only]` in spec): 1-2 parallel read-only tasks that map existing files, interfaces, and constraints.\n\
                 - Stage 2 (Build, `waits_on` Stage 1): 1-4 writer tasks with STRICTLY DISJOINT `writes` path globs (one writer per area, never overlapping) and explicit `[verify: <cmd>]` in spec.\n\
                 - Stage 3 (Verify & Review, `writes: []`, `[read_only]` in spec, `waits_on` Stage 2): 1 clean-context verification & review task checking contract vs diff + test evidence.",
