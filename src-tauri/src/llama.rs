@@ -1040,6 +1040,49 @@ fn detect_flash_attn_args(bin: &str) -> Vec<&'static str> {
     vec!["-fa"]
 }
 
+fn llama_pid_path() -> PathBuf {
+    desktop_dir().join("llama-server.pid")
+}
+
+/// Reap an orphaned `llama-server` left behind by a prior crash or Cmd+Q before v0.1.2,
+/// verifying the process is actually `llama-server` so we never touch an unrelated PID.
+fn reap_stale_llama_pid() {
+    let pid_file = llama_pid_path();
+    let Ok(raw) = std::fs::read_to_string(&pid_file) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&pid_file);
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        if let Ok(out) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .output()
+        {
+            let cmdline = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            if cmdline.contains("llama-server") {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .output();
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+}
+
+/// Ensure we bind an available localhost port, scanning `preferred..preferred+20` if
+/// another service already occupies `preferred` (e.g. a user dev server on :8080).
+fn pick_available_port(preferred: u16) -> u16 {
+    for candidate in preferred..=preferred.saturating_add(20) {
+        if std::net::TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            return candidate;
+        }
+    }
+    preferred
+}
+
 impl SidecarManager {
     fn spawn_llama_process(
         &self,
@@ -1054,6 +1097,8 @@ impl SidecarManager {
         })?;
 
         self.stop_llama();
+        reap_stale_llama_pid();
+        let port = pick_available_port(port);
 
         let log_path = llama_log_path();
         let mut log_file = OpenOptions::new()
@@ -1111,6 +1156,7 @@ impl SidecarManager {
             .map_err(|e| format!("Failed to spawn llama-server: {e}"))?;
 
         let pid = child.id();
+        let _ = std::fs::write(llama_pid_path(), pid.to_string());
         let mut guard = self.llama.lock().map_err(|_| "Mutex poisoned".to_string())?;
         *guard = Some(RunningLlama {
             child,
@@ -1221,19 +1267,24 @@ impl SidecarManager {
             return None;
         }
         if let Some(last) = prefs.last_model {
+            let effective_ctx = if prefs.default_ctx_size == 0 {
+                0
+            } else {
+                prefs.default_ctx_size
+            };
             if last.kind == "file" && Path::new(&last.target).is_file() {
                 return self
                     .start_llama_file(
                         last.target,
                         Some(last.display_name),
                         last.port,
-                        last.ctx_size,
+                        effective_ctx,
                     )
                     .ok();
             }
             if last.kind == "hf" && !last.target.trim().is_empty() {
                 return self
-                    .start_llama(last.target, last.quant, last.port, last.ctx_size)
+                    .start_llama(last.target, last.quant, last.port, effective_ctx)
                     .ok();
             }
         }
@@ -1260,6 +1311,7 @@ impl SidecarManager {
                 let _ = running.child.wait();
             }
         }
+        let _ = std::fs::remove_file(llama_pid_path());
     }
 
     pub fn llama_status_sync(&self) -> ManagedLlamaStatus {

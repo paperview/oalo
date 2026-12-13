@@ -884,6 +884,13 @@ pub fn run() {
             bot_connection_delete,
             base_bot_chat_stream,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Oalo");
+        .build(tauri::generate_context!())
+        .expect("error while building Oalo")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    st.shutdown_all();
+                }
+            }
+        });
 }
