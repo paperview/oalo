@@ -283,8 +283,14 @@ export function DesignStudioView({
     [persistSession],
   );
 
-  // Initial load of canvases & tracked apps
+  const didInitialLoadRef = useRef(false);
+  const onConsumeSeedRef = useRef(onConsumeInitialSeed);
+  onConsumeSeedRef.current = onConsumeInitialSeed;
+
+  // Initial load of canvases & tracked apps (runs once on mount, plus whenever a new non-null initialSeed arrives)
   useEffect(() => {
+    if (didInitialLoadRef.current && !initialSeed) return;
+    didInitialLoadRef.current = true;
     (async () => {
       try {
         const [sessList, projs] = await Promise.all([
@@ -294,7 +300,7 @@ export function DesignStudioView({
         setSessions(sessList);
         setProjects(projs);
         if (initialSeed) {
-          onConsumeInitialSeed?.();
+          onConsumeSeedRef.current?.();
           const wantKind = initialSeed.kind || "ui";
           if (initialSeed.prompt) setPromptInput(initialSeed.prompt);
           if (initialSeed.layer) setSceneTargetLayer(initialSeed.layer);
@@ -341,7 +347,7 @@ export function DesignStudioView({
         await createCanvas("ui", null);
       }
     })();
-  }, [createCanvas, initialSeed, onConsumeInitialSeed]);
+  }, [createCanvas, initialSeed]);
 
   // Close palette popover on outside click
   useEffect(() => {
