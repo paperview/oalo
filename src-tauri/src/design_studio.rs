@@ -201,10 +201,13 @@ pub async fn run_design_generate(app: AppHandle, req: DesignGenerateRequest) -> 
     run_design_generate_local_openai(app, req).await
 }
 
-async fn run_design_generate_local_openai(
-    app: AppHandle,
-    req: DesignGenerateRequest,
-) -> Result<(), String> {
+pub(crate) async fn stream_design_generate_local_openai<F>(
+    req: &DesignGenerateRequest,
+    mut on_chunk: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str),
+{
     let base_url = req
         .base_url
         .as_deref()
@@ -233,33 +236,15 @@ async fn run_design_generate_local_openai(
         http_req = http_req.bearer_auth(token);
     }
 
-    let resp = match http_req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            let msg = format!("Could not reach local model at {base_url}: {e}");
-            let _ = app.emit(
-                "design:error",
-                DesignErrorEvent {
-                    request_id: req.request_id,
-                    error: msg.clone(),
-                },
-            );
-            return Err(msg);
-        }
-    };
+    let resp = http_req
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach local model at {base_url}: {e}"))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        let msg = format!("HTTP {status}: {}", body.chars().take(280).collect::<String>());
-        let _ = app.emit(
-            "design:error",
-            DesignErrorEvent {
-                request_id: req.request_id,
-                error: msg.clone(),
-            },
-        );
-        return Err(msg);
+        return Err(format!("HTTP {status}: {}", body.chars().take(280).collect::<String>()));
     }
 
     let mut stream = resp.bytes_stream();
@@ -287,40 +272,58 @@ async fn run_design_generate_local_openai(
                         {
                             if !delta.is_empty() {
                                 full.push_str(delta);
-                                let _ = app.emit(
-                                    "design:chunk",
-                                    DesignChunkEvent {
-                                        request_id: req.request_id.clone(),
-                                        delta: delta.to_string(),
-                                    },
-                                );
+                                on_chunk(delta);
                             }
                         }
                     }
                 }
             }
             Err(e) => {
-                let msg = format!("Stream interrupted: {e}");
-                let _ = app.emit(
-                    "design:error",
-                    DesignErrorEvent {
-                        request_id: req.request_id,
-                        error: msg.clone(),
-                    },
-                );
-                return Err(msg);
+                return Err(format!("Stream interrupted: {e}"));
             }
         }
     }
 
-    let _ = app.emit(
-        "design:done",
-        DesignDoneEvent {
-            request_id: req.request_id,
-            full_text: full,
-        },
-    );
-    Ok(())
+    Ok(full)
+}
+
+async fn run_design_generate_local_openai(
+    app: AppHandle,
+    req: DesignGenerateRequest,
+) -> Result<(), String> {
+    let req_id = req.request_id.clone();
+    match stream_design_generate_local_openai(&req, |delta| {
+        let _ = app.emit(
+            "design:chunk",
+            DesignChunkEvent {
+                request_id: req_id.clone(),
+                delta: delta.to_string(),
+            },
+        );
+    })
+    .await
+    {
+        Ok(full) => {
+            let _ = app.emit(
+                "design:done",
+                DesignDoneEvent {
+                    request_id: req.request_id,
+                    full_text: full,
+                },
+            );
+            Ok(())
+        }
+        Err(msg) => {
+            let _ = app.emit(
+                "design:error",
+                DesignErrorEvent {
+                    request_id: req.request_id,
+                    error: msg.clone(),
+                },
+            );
+            Err(msg)
+        }
+    }
 }
 
 async fn run_design_generate_cli(app: AppHandle, req: DesignGenerateRequest) -> Result<(), String> {
@@ -558,5 +561,109 @@ mod tests {
         assert_eq!(claude_content.matches(END_MARKER).count(), 1);
 
         let _ = remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn persists_lists_loads_and_deletes_design_sessions_and_blocks_traversal() {
+        let root = std::env::temp_dir().join(format!("oalo_design_sess_{}", uuid::Uuid::new_v4()));
+        let _guard = crate::llama::with_test_oalo_home(root.clone());
+
+        assert!(load_design_session("../escape").is_err());
+        assert!(delete_design_session("a/b").is_err());
+
+        let sess = DesignCanvasSession {
+            id: "sess_ui_1".into(),
+            title: "Telemetry Dashboard".into(),
+            canvas_kind: "ui".into(),
+            project_id: Some("proj_1".into()),
+            prompt: "Clean industrial dark dashboard".into(),
+            locked_artboard_id: Some("ab_1".into()),
+            artboards: vec![DesignArtboardRecord {
+                id: "ab_1".into(),
+                parent_ids: vec![],
+                lens: "Swiss Editorial".into(),
+                title: "Swiss Telemetry".into(),
+                rationale: "High-contrast tabular layout".into(),
+                status: "ready".into(),
+                model_label: "local-qwen".into(),
+                html: "<main>Dashboard</main>".into(),
+                scene_layers: None,
+                tokens: json!({"accent": "#0c9490"}),
+                pos_x: 100.0,
+                pos_y: 80.0,
+                branch_name: None,
+                error: None,
+                created_at: "2026-12-12T00:00:00Z".into(),
+            }],
+            pins: vec![],
+            updated_at: String::new(),
+        };
+
+        let saved = save_design_session(sess).unwrap();
+        assert!(!saved.updated_at.is_empty());
+
+        let list = list_design_sessions();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "sess_ui_1");
+        assert_eq!(list[0].artboard_count, 1);
+
+        let loaded = load_design_session("sess_ui_1").unwrap();
+        assert_eq!(loaded.title, "Telemetry Dashboard");
+        assert_eq!(loaded.artboards[0].html, "<main>Dashboard</main>");
+
+        delete_design_session("sess_ui_1").unwrap();
+        assert!(list_design_sessions().is_empty());
+        let _ = remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn streams_real_sse_2d_and_3d_design_generation_over_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 8192];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            assert!(req_text.contains("POST /v1/chat/completions"));
+            assert!(req_text.contains("\"stream\":true"));
+
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"title\\\":\\\"Obsidian\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" Studio\\\",\\\"html\\\":\\\"<section>OK</section>\\\"}\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            sock.write_all(sse.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let req = DesignGenerateRequest {
+            request_id: "des_1".into(),
+            engine_kind: "local".into(),
+            base_url: Some(format!("http://127.0.0.1:{}/v1", addr.port())),
+            model: Some("local-design".into()),
+            cli_provider: None,
+            system_prompt: "Return JSON artboard".into(),
+            user_prompt: "Create a dark studio UI".into(),
+            temperature: Some(0.6),
+        };
+
+        let mut chunks = Vec::new();
+        let full = stream_design_generate_local_openai(&req, |d| chunks.push(d.to_string()))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(chunks.len(), 2);
+        let parsed: Value = serde_json::from_str(&full).unwrap();
+        assert_eq!(parsed["title"], "Obsidian Studio");
+        assert_eq!(parsed["html"], "<section>OK</section>");
     }
 }

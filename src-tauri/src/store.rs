@@ -101,3 +101,64 @@ pub fn delete_session(id: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_reloads_lists_and_deletes_chat_history_sessions() {
+        let root = std::env::temp_dir().join(format!("oalo_store_test_{}", uuid::Uuid::new_v4()));
+        let _guard = crate::llama::with_test_oalo_home(root.clone());
+
+        assert!(load_session("../bad").is_err());
+
+        let sess = ChatSession {
+            id: "chat_hist_1".into(),
+            title: "Architecture Discussion".into(),
+            model: "qwen3-14b".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            system_prompt: "You are helpful.".into(),
+            temperature: 0.7,
+            messages: vec![
+                StoredMessage {
+                    id: "m1".into(),
+                    role: "user".into(),
+                    content: "How does Harmony work?".into(),
+                    reasoning: None,
+                    tokens: None,
+                    tok_per_sec: None,
+                    created_at: "2026-12-12T00:00:00Z".into(),
+                },
+                StoredMessage {
+                    id: "m2".into(),
+                    role: "assistant".into(),
+                    content: "Each task runs in an isolated git worktree.".into(),
+                    reasoning: Some("Explain worktree isolation.".into()),
+                    tokens: Some(12),
+                    tok_per_sec: Some(45.0),
+                    created_at: "2026-12-12T00:00:01Z".into(),
+                },
+            ],
+            updated_at: String::new(),
+        };
+
+        save_session(sess).unwrap();
+        let list = list_sessions();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].turn_count, 1);
+        assert_eq!(list[0].title, "Architecture Discussion");
+
+        let loaded = load_session("chat_hist_1").unwrap();
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(
+            loaded.messages[1].reasoning.as_deref(),
+            Some("Explain worktree isolation.")
+        );
+
+        delete_session("chat_hist_1").unwrap();
+        assert!(list_sessions().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

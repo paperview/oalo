@@ -69,12 +69,7 @@ pub struct BaseBotConvEvent {
 }
 
 fn connections_path() -> PathBuf {
-    let base = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".oalo")
-        .join("desktop");
-    let _ = std::fs::create_dir_all(&base);
-    base.join("bot_connections.json")
+    crate::llama::desktop_dir().join("bot_connections.json")
 }
 
 fn load_stored_connections() -> Vec<StoredBotConnection> {
@@ -234,27 +229,21 @@ pub fn list_base_bots(server_url: &str) -> Result<Vec<BaseBotInfo>, String> {
     Ok(bots)
 }
 
-/// Stream a chat turn against a Base bot's Permissioned Knowledge Graph using
-/// the Conversations API (`POST /api/v1/chat/conversations`, `GET .../stream`,
-/// `POST .../messages`), emitting standard `chat-chunk` / `chat-done` / `chat-error` events.
-pub async fn run_base_bot_chat_stream(
-    app: AppHandle,
-    registry: Arc<StreamRegistry>,
-    req: BaseBotChatRequest,
-) -> Result<(), String> {
+pub(crate) async fn stream_base_bot_chat<FConv, FChunk>(
+    req: &BaseBotChatRequest,
+    cancel_flag: &AtomicBool,
+    mut on_conv: FConv,
+    mut on_chunk: FChunk,
+) -> Result<(u64, bool), String>
+where
+    FConv: FnMut(&str, i64),
+    FChunk: FnMut(&str, &str),
+{
     let conn = load_stored_connections()
         .into_iter()
         .find(|c| c.id == req.connection_id)
         .ok_or_else(|| "Saved bot connection not found.".to_string())?;
 
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut map = registry.active.lock().map_err(|_| "Registry poisoned".to_string())?;
-        map.insert(req.request_id.clone(), cancel_flag.clone());
-    }
-
-    let req_id = req.request_id.clone();
-    let started = Instant::now();
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .build()
@@ -272,103 +261,62 @@ pub async fn run_base_bot_chat_stream(
                 .json(&json!({ "external_ref": conn.external_ref }))
                 .send()
                 .await
-                .map_err(|e| {
-                    cleanup(&registry, &req_id);
-                    let msg = format!("Could not reach Base ({base}): {e}");
-                    let _ = app.emit("chat:error", ChatErrorEvent { request_id: req_id.clone(), error: msg.clone() });
-                    msg
-                })?;
+                .map_err(|e| format!("Could not reach Base ({base}): {e}"))?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                cleanup(&registry, &req_id);
                 let snippet: String = body.chars().take(220).collect();
-                let msg = format!("Base conversation error ({status}): {snippet}");
-                let _ = app.emit("chat:error", ChatErrorEvent { request_id: req_id.clone(), error: msg.clone() });
-                return Err(msg);
+                return Err(format!("Base conversation error ({status}): {snippet}"));
             }
 
-            let val: Value = resp.json().await.map_err(|e| {
-                cleanup(&registry, &req_id);
-                format!("Invalid conversation JSON: {e}")
-            })?;
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("Invalid conversation JSON: {e}"))?;
 
             let cid = val
                 .get("id")
                 .or_else(|| val.get("conversation").and_then(|c| c.get("id")))
                 .and_then(|v| v.as_i64())
-                .ok_or_else(|| {
-                    cleanup(&registry, &req_id);
-                    "Base did not return a conversation id.".to_string()
-                })?;
+                .ok_or_else(|| "Base did not return a conversation id.".to_string())?;
 
-            let _ = app.emit(
-                "base:bot_conv",
-                BaseBotConvEvent {
-                    request_id: req_id.clone(),
-                    connection_id: conn.id.clone(),
-                    conversation_id: cid,
-                },
-            );
+            on_conv(&conn.id, cid);
             cid
         }
     };
 
     // 2. Open SSE stream BEFORE sending the user message so no delta is missed.
     let stream_url = format!("{base}/api/v1/chat/conversations/{conv_id}/stream?layers=text");
-    let sse_resp = match client
+    let sse_resp = client
         .get(&stream_url)
         .bearer_auth(&conn.token)
         .header("Accept", "text/event-stream")
         .send()
         .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            let status = r.status();
-            let body = r.text().await.unwrap_or_default();
-            cleanup(&registry, &req_id);
-            let snippet: String = body.chars().take(220).collect();
-            let msg = format!("Base SSE stream error ({status}): {snippet}");
-            let _ = app.emit("chat:error", ChatErrorEvent { request_id: req_id.clone(), error: msg.clone() });
-            return Err(msg);
-        }
-        Err(e) => {
-            cleanup(&registry, &req_id);
-            let msg = format!("SSE connect failed: {e}");
-            let _ = app.emit("chat:error", ChatErrorEvent { request_id: req_id.clone(), error: msg.clone() });
-            return Err(msg);
-        }
-    };
+        .map_err(|e| format!("SSE connect failed: {e}"))?;
+    if !sse_resp.status().is_success() {
+        let status = sse_resp.status();
+        let body = sse_resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(220).collect();
+        return Err(format!("Base SSE stream error ({status}): {snippet}"));
+    }
 
     // 3. Fire POST /messages with Idempotency-Key
     let msg_url = format!("{base}/api/v1/chat/conversations/{conv_id}/messages");
     let send_resp = client
         .post(&msg_url)
         .bearer_auth(&conn.token)
-        .header("Idempotency-Key", &req_id)
+        .header("Idempotency-Key", &req.request_id)
         .json(&json!({ "text": req.text }))
         .send()
-        .await;
-
-    match send_resp {
-        Ok(r) if r.status().is_success() => {}
-        Ok(r) => {
-            let status = r.status();
-            let body = r.text().await.unwrap_or_default();
-            cleanup(&registry, &req_id);
-            let snippet: String = body.chars().take(220).collect();
-            let msg = format!("Base send_message failed ({status}): {snippet}");
-            let _ = app.emit("chat:error", ChatErrorEvent { request_id: req_id.clone(), error: msg.clone() });
-            return Err(msg);
-        }
-        Err(e) => {
-            cleanup(&registry, &req_id);
-            let msg = format!("Base send_message error: {e}");
-            let _ = app.emit("chat:error", ChatErrorEvent { request_id: req_id.clone(), error: msg.clone() });
-            return Err(msg);
-        }
+        .await
+        .map_err(|e| format!("Base send_message error: {e}"))?;
+    if !send_resp.status().is_success() {
+        let status = send_resp.status();
+        let body = send_resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(220).collect();
+        return Err(format!("Base send_message failed ({status}): {snippet}"));
     }
 
     // 4. Tail SSE events until `done`, `error`, or cancel
@@ -413,31 +361,16 @@ pub async fn run_base_bot_chat_stream(
                             if !delta.is_empty() {
                                 saw_delta = true;
                                 approx_tokens += (delta.len() as u64 / 4).max(1);
-                                let _ = app.emit(
-                                    "chat:chunk",
-                                    ChatChunkEvent {
-                                        request_id: req_id.clone(),
-                                        delta_content: delta.to_string(),
-                                        delta_reasoning: String::new(),
-                                    },
-                                );
+                                on_chunk(delta, "");
                             }
                         }
                     }
                     "message" => {
-                        // Only emit full message body if no incremental deltas were streamed
                         if !saw_delta {
                             if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
                                 if !text.is_empty() {
                                     approx_tokens += (text.len() as u64 / 4).max(1);
-                                    let _ = app.emit(
-                                        "chat:chunk",
-                                        ChatChunkEvent {
-                                            request_id: req_id.clone(),
-                                            delta_content: text.to_string(),
-                                            delta_reasoning: String::new(),
-                                        },
-                                    );
+                                    on_chunk(text, "");
                                 }
                             }
                         }
@@ -451,14 +384,7 @@ pub async fn run_base_bot_chat_stream(
                         } else {
                             format!("[{tool}] {status}: {summary}\n")
                         };
-                        let _ = app.emit(
-                            "chat:chunk",
-                            ChatChunkEvent {
-                                request_id: req_id.clone(),
-                                delta_content: String::new(),
-                                delta_reasoning: trace,
-                            },
-                        );
+                        on_chunk("", &trace);
                     }
                     "done" => {
                         finished = true;
@@ -470,8 +396,6 @@ pub async fn run_base_bot_chat_stream(
                             .and_then(|v| v.as_str())
                             .unwrap_or("Base bot returned an error")
                             .to_string();
-                        cleanup(&registry, &req_id);
-                        let _ = app.emit("chat:error", ChatErrorEvent { request_id: req_id.clone(), error: msg.clone() });
                         return Err(msg);
                     }
                     _ => {}
@@ -483,24 +407,215 @@ pub async fn run_base_bot_chat_stream(
         }
     }
 
-    cleanup(&registry, &req_id);
-    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
-    let tok_per_sec = ((approx_tokens as f64 / (elapsed_ms as f64 / 1000.0).max(0.05)) * 10.0).round() / 10.0;
-    let _ = app.emit(
-        "chat:done",
-        ChatDoneEvent {
-            request_id: req_id,
-            tokens: approx_tokens,
-            elapsed_ms,
-            tok_per_sec,
-            cancelled,
+    Ok((approx_tokens, cancelled))
+}
+
+/// Stream a chat turn against a Base bot's Permissioned Knowledge Graph using
+/// the Conversations API (`POST /api/v1/chat/conversations`, `GET .../stream`,
+/// `POST .../messages`), emitting standard `chat:chunk` / `chat:done` / `chat:error` events.
+pub async fn run_base_bot_chat_stream(
+    app: AppHandle,
+    registry: Arc<StreamRegistry>,
+    req: BaseBotChatRequest,
+) -> Result<(), String> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = registry.active.lock().map_err(|_| "Registry poisoned".to_string())?;
+        map.insert(req.request_id.clone(), cancel_flag.clone());
+    }
+
+    let req_id = req.request_id.clone();
+    let started = Instant::now();
+    let res = stream_base_bot_chat(
+        &req,
+        &cancel_flag,
+        |connection_id, conversation_id| {
+            let _ = app.emit(
+                "base:bot_conv",
+                BaseBotConvEvent {
+                    request_id: req_id.clone(),
+                    connection_id: connection_id.to_string(),
+                    conversation_id,
+                },
+            );
         },
-    );
-    Ok(())
+        |delta_content, delta_reasoning| {
+            let _ = app.emit(
+                "chat:chunk",
+                ChatChunkEvent {
+                    request_id: req_id.clone(),
+                    delta_content: delta_content.to_string(),
+                    delta_reasoning: delta_reasoning.to_string(),
+                },
+            );
+        },
+    )
+    .await;
+
+    cleanup(&registry, &req_id);
+    match res {
+        Ok((approx_tokens, cancelled)) => {
+            let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+            let tok_per_sec =
+                ((approx_tokens as f64 / (elapsed_ms as f64 / 1000.0).max(0.05)) * 10.0).round()
+                    / 10.0;
+            let _ = app.emit(
+                "chat:done",
+                ChatDoneEvent {
+                    request_id: req_id,
+                    tokens: approx_tokens,
+                    elapsed_ms,
+                    tok_per_sec,
+                    cancelled,
+                },
+            );
+            Ok(())
+        }
+        Err(msg) => {
+            let _ = app.emit(
+                "chat:error",
+                ChatErrorEvent {
+                    request_id: req_id,
+                    error: msg.clone(),
+                },
+            );
+            Err(msg)
+        }
+    }
 }
 
 fn cleanup(registry: &Arc<StreamRegistry>, req_id: &str) {
     if let Ok(mut map) = registry.active.lock() {
         map.remove(req_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn saves_bot_connection_securely_and_streams_full_conversations_api() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let root = std::env::temp_dir().join(format!("oalo_bots_e2e_{}", uuid::Uuid::new_v4()));
+        let _guard = crate::llama::with_test_oalo_home(root.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://127.0.0.1:{}", addr.port());
+
+        // 1. Save bot connection — verify raw token is NEVER exposed in PublicBotConnection
+        let saved = save_bot_connection(SaveBotConnectionRequest {
+            label: "Canon Graph Bot".into(),
+            server_url: server_url.clone(),
+            bot_id: Some("bot_canon".into()),
+            external_ref: Some("desktop-user-1".into()),
+            token: "bot_secret_token_xyz".into(),
+        })
+        .unwrap();
+        let listed = list_saved_bot_connections();
+        assert_eq!(listed.len(), 1);
+        let pub_json = serde_json::to_string(&listed).unwrap();
+        assert!(!pub_json.contains("bot_secret_token_xyz"));
+
+        // 2. Run real 3-step Conversations API against local mock server
+        let srv = tokio::spawn(async move {
+            // Step A: POST /api/v1/chat/conversations
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s1.read(&mut buf).await.unwrap();
+            let r1 = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(r1.contains("POST /api/v1/chat/conversations"));
+            assert!(r1.to_ascii_lowercase().contains("authorization: bearer bot_secret_token_xyz"));
+            let b1 = r#"{"id":77}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b1.len(),
+                    b1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s1.shutdown().await.unwrap();
+
+            // Step B: GET /api/v1/chat/conversations/77/stream?layers=text
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap();
+            let r2 = String::from_utf8_lossy(&buf[..n2]).to_string();
+            assert!(r2.contains("GET /api/v1/chat/conversations/77/stream?layers=text"));
+            assert!(r2.to_ascii_lowercase().contains("authorization: bearer bot_secret_token_xyz"));
+            // Send SSE headers immediately so client proceeds to Step C (POST /messages)
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            s2.flush().await.unwrap();
+
+            // Step C: POST /api/v1/chat/conversations/77/messages
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let n3 = s3.read(&mut buf).await.unwrap();
+            let r3 = String::from_utf8_lossy(&buf[..n3]).to_string();
+            assert!(r3.contains("POST /api/v1/chat/conversations/77/messages"));
+            assert!(r3.contains("idempotency-key: req_bot_1") || r3.contains("Idempotency-Key: req_bot_1"));
+            let b3 = r#"{"ok":true}"#;
+            s3.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b3.len(),
+                    b3
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s3.shutdown().await.unwrap();
+
+            // Stream tool_status + deltas + done on s2
+            let events = concat!(
+                "event: tool_status\ndata: {\"tool\":\"knowledge_graph\",\"status\":\"resolved\",\"summary\":\"3 gated nodes\"}\n\n",
+                "event: delta\ndata: {\"text\":\"Graph answer: \"}\n\n",
+                "event: delta\ndata: {\"text\":\"gate passed.\"}\n\n",
+                "event: done\ndata: {}\n\n"
+            );
+            s2.write_all(events.as_bytes()).await.unwrap();
+            s2.shutdown().await.unwrap();
+        });
+
+        let req = BaseBotChatRequest {
+            request_id: "req_bot_1".into(),
+            connection_id: saved.id.clone(),
+            conversation_id: None,
+            text: "Query gated canon".into(),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut seen_conv = None;
+        let mut answer = String::new();
+        let mut trace = String::new();
+
+        let (tokens, cancelled) = stream_base_bot_chat(
+            &req,
+            &cancel,
+            |_, cid| seen_conv = Some(cid),
+            |c, r| {
+                answer.push_str(c);
+                trace.push_str(r);
+            },
+        )
+        .await
+        .unwrap();
+        srv.await.unwrap();
+
+        assert!(!cancelled);
+        assert!(tokens >= 2);
+        assert_eq!(seen_conv, Some(77));
+        assert_eq!(answer, "Graph answer: gate passed.");
+        assert!(trace.contains("[knowledge_graph] resolved: 3 gated nodes"));
+
+        delete_bot_connection(&saved.id).unwrap();
+        assert!(list_saved_bot_connections().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

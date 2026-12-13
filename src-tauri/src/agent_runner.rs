@@ -974,3 +974,75 @@ fn finish_base_agent(
         },
     );
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executes_agent_file_and_shell_tools_with_path_sandboxing_and_permission_modes() {
+        let dir = std::env::temp_dir().join(format!("oalo_agent_tools_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        // 1. write_file inside worktree succeeds; escaping worktree is rejected
+        let (_, out_w) = execute_base_agent_tool(
+            &dir,
+            "supervised",
+            "write_file",
+            &json!({"path": "src/demo.txt", "content": "line1\nline2\n"}),
+        );
+        assert!(out_w.contains("Wrote 12 bytes"));
+        let (_, out_esc) = execute_base_agent_tool(
+            &dir,
+            "auto",
+            "write_file",
+            &json!({"path": "../escape.txt", "content": "bad"}),
+        );
+        assert!(out_esc.contains("Error:"));
+
+        // 2. edit_file + read_file + list_files
+        let (_, out_e) = execute_base_agent_tool(
+            &dir,
+            "supervised",
+            "edit_file",
+            &json!({"path": "src/demo.txt", "target": "line2", "replacement": "line2-edited"}),
+        );
+        assert!(out_e.contains("Updated"));
+        let (_, out_r) = execute_base_agent_tool(
+            &dir,
+            "supervised",
+            "read_file",
+            &json!({"path": "src/demo.txt"}),
+        );
+        assert_eq!(out_r, "line1\nline2-edited\n");
+        let (_, out_ls) = execute_base_agent_tool(&dir, "supervised", "list_files", &json!({}));
+        assert!(out_ls.contains("src/demo.txt"));
+
+        // 3. run_shell is blocked in supervised mode and runs in auto mode
+        let (_, out_sup) = execute_base_agent_tool(
+            &dir,
+            "supervised",
+            "run_shell",
+            &json!({"command": "echo hi"}),
+        );
+        assert!(out_sup.contains("Supervised mode"));
+        let (_, out_auto) = execute_base_agent_tool(
+            &dir,
+            "auto",
+            "run_shell",
+            &json!({"command": "echo auto-ok"}),
+        );
+        assert!(out_auto.contains("exit_code=0") && out_auto.contains("auto-ok"));
+
+        // 4. Claude stream-json parser extracts assistant text and tool_use markers cleanly
+        let parsed = parse_agent_line(
+            "claude",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Working"},{"type":"tool_use","name":"Read"}]}}"#,
+        )
+        .unwrap();
+        assert!(parsed.contains("Working") && parsed.contains("[tool: Read]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

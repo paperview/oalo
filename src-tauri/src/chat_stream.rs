@@ -72,17 +72,14 @@ pub struct HfGgufFile {
     pub fit: String, // "fits" | "tight" | "too_large"
 }
 
-pub async fn run_chat_stream(
-    app: AppHandle,
-    registry: Arc<StreamRegistry>,
-    req: ChatStreamRequest,
-) -> Result<(), String> {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut map = registry.active.lock().map_err(|_| "Registry poisoned".to_string())?;
-        map.insert(req.request_id.clone(), cancel_flag.clone());
-    }
-
+pub(crate) async fn stream_chat_openai<F>(
+    req: &ChatStreamRequest,
+    cancel_flag: &AtomicBool,
+    mut on_chunk: F,
+) -> Result<(u64, bool), String>
+where
+    F: FnMut(&str, &str),
+{
     let url = format!("{}/chat/completions", req.base_url.trim_end_matches('/'));
     let mut payload = json!({
         "model": req.model,
@@ -116,26 +113,18 @@ pub async fn run_chat_stream(
         http_req = http_req.bearer_auth(key);
     }
 
-    let req_id = req.request_id.clone();
-    let started = Instant::now();
-
-    let resp = match http_req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            cleanup_stream(&registry, &req_id);
-            let msg = format!("Could not reach {}: {e}", req.base_url);
-            let _ = app.emit("chat:error", ChatErrorEvent { request_id: req_id, error: msg.clone() });
-            return Err(msg);
-        }
-    };
+    let resp = http_req
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach {}: {e}", req.base_url))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        cleanup_stream(&registry, &req_id);
-        let msg = format!("Server returned HTTP {status}: {}", body.chars().take(300).collect::<String>());
-        let _ = app.emit("chat:error", ChatErrorEvent { request_id: req_id, error: msg.clone() });
-        return Err(msg);
+        return Err(format!(
+            "Server returned HTTP {status}: {}",
+            body.chars().take(300).collect::<String>()
+        ));
     }
 
     let mut stream = resp.bytes_stream();
@@ -191,36 +180,70 @@ pub async fn run_chat_stream(
                     .unwrap_or("");
                 if !content.is_empty() || !reasoning.is_empty() {
                     approx_tokens += 1;
-                    let _ = app.emit(
-                        "chat:chunk",
-                        ChatChunkEvent {
-                            request_id: req_id.clone(),
-                            delta_content: content.to_string(),
-                            delta_reasoning: reasoning.to_string(),
-                        },
-                    );
+                    on_chunk(content, reasoning);
                 }
             }
         }
     }
 
-    cleanup_stream(&registry, &req_id);
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let tokens = usage_tokens.unwrap_or(approx_tokens);
-    let secs = (elapsed_ms as f64 / 1000.0).max(0.05);
-    let tok_per_sec = ((tokens as f64 / secs) * 10.0).round() / 10.0;
+    Ok((usage_tokens.unwrap_or(approx_tokens), cancelled))
+}
 
-    let _ = app.emit(
-        "chat:done",
-        ChatDoneEvent {
-            request_id: req_id,
-            tokens,
-            elapsed_ms,
-            tok_per_sec,
-            cancelled,
-        },
-    );
-    Ok(())
+pub async fn run_chat_stream(
+    app: AppHandle,
+    registry: Arc<StreamRegistry>,
+    req: ChatStreamRequest,
+) -> Result<(), String> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = registry.active.lock().map_err(|_| "Registry poisoned".to_string())?;
+        map.insert(req.request_id.clone(), cancel_flag.clone());
+    }
+
+    let req_id = req.request_id.clone();
+    let started = Instant::now();
+
+    let res = stream_chat_openai(&req, &cancel_flag, |content, reasoning| {
+        let _ = app.emit(
+            "chat:chunk",
+            ChatChunkEvent {
+                request_id: req_id.clone(),
+                delta_content: content.to_string(),
+                delta_reasoning: reasoning.to_string(),
+            },
+        );
+    })
+    .await;
+
+    cleanup_stream(&registry, &req_id);
+    match res {
+        Ok((tokens, cancelled)) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let secs = (elapsed_ms as f64 / 1000.0).max(0.05);
+            let tok_per_sec = ((tokens as f64 / secs) * 10.0).round() / 10.0;
+            let _ = app.emit(
+                "chat:done",
+                ChatDoneEvent {
+                    request_id: req_id,
+                    tokens,
+                    elapsed_ms,
+                    tok_per_sec,
+                    cancelled,
+                },
+            );
+            Ok(())
+        }
+        Err(msg) => {
+            let _ = app.emit(
+                "chat:error",
+                ChatErrorEvent {
+                    request_id: req_id,
+                    error: msg.clone(),
+                },
+            );
+            Err(msg)
+        }
+    }
 }
 
 fn cleanup_stream(registry: &StreamRegistry, req_id: &str) {
@@ -369,4 +392,100 @@ pub async fn list_hf_gguf_files(repo: String) -> Result<Vec<HfGgufFile>, String>
     }
     files.sort_by(|a, b| a.size_gb.partial_cmp(&b.size_gb).unwrap_or(std::cmp::Ordering::Equal));
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn streams_reasoning_and_content_without_duplication_and_supports_cancel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Request 1: full reasoning + content + usage
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 8192];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            assert!(req_text.contains("POST /v1/chat/completions"));
+            assert!(req_text.to_ascii_lowercase().contains("authorization: bearer secret-test-key"));
+
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Step 1: check.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"world!\"}}],\"usage\":{\"completion_tokens\":42}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            sock.write_all(sse.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+
+            // Request 2: slow stream cancelled mid-flight
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let _ = sock2.read(&mut req_buf).await;
+            let part1 = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Part 1\"}}]}\n\n"
+            );
+            let _ = sock2.write_all(part1.as_bytes()).await;
+            let _ = sock2.flush().await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = sock2
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"Part 2\"}}]}\n\n")
+                .await;
+            let _ = sock2.shutdown().await;
+        });
+
+        let req = ChatStreamRequest {
+            request_id: "chat_1".into(),
+            base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+            model: "qwen3-local".into(),
+            messages: vec![ChatMessageInput {
+                role: "user".into(),
+                content: "Say hello".into(),
+            }],
+            temperature: Some(0.4),
+            top_p: Some(0.9),
+            max_tokens: Some(256),
+            api_key: Some("secret-test-key".into()),
+        };
+
+        let cancel = AtomicBool::new(false);
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let (tokens, cancelled) = stream_chat_openai(&req, &cancel, |c, r| {
+            content.push_str(c);
+            reasoning.push_str(r);
+        })
+        .await
+        .unwrap();
+
+        assert!(!cancelled);
+        assert_eq!(tokens, 42);
+        assert_eq!(reasoning, "Step 1: check.");
+        assert_eq!(content, "Hello world!");
+
+        // Now verify mid-stream cancellation works
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let cancel2_trigger = cancel2.clone();
+        let mut content2 = String::new();
+        let (_, was_cancelled) = stream_chat_openai(&req, &cancel2, |c, _| {
+            content2.push_str(c);
+            cancel2_trigger.store(true, Ordering::Relaxed);
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert!(was_cancelled);
+        assert_eq!(content2, "Part 1");
+    }
 }

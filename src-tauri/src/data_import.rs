@@ -803,11 +803,7 @@ pub fn create_base_sync_model(req: CreateSyncModelRequest) -> Result<Value, Stri
 }
 
 fn temp_import_file(prefix: &str) -> Result<PathBuf, String> {
-    let dir = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".oalo")
-        .join("desktop")
-        .join("tmp");
+    let dir = crate::llama::desktop_dir().join("tmp");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating tmp dir: {e}"))?;
     Ok(dir.join(format!("{prefix}_{}.json", uuid::Uuid::new_v4())))
 }

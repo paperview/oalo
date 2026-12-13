@@ -127,8 +127,16 @@ pub async fn sync_platform_docs_from_base(server_url: &str) -> Result<PlatformDo
         .await
         .map_err(|e| format!("Could not reach {url}: {e}"))?;
 
-    if !resp.status().is_success() {
-        // Older Base image without /docs/bundle yet — keep any existing local cache cleanly.
+    let is_json = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("json"))
+        .unwrap_or(false);
+
+    if !resp.status().is_success() || !is_json {
+        // Older Base image without /docs/bundle yet (may return 404 or 200 HTML SPA fallback)
+        // — keep any existing local cache cleanly.
         if let Some(existing) = load_cached_platform_docs() {
             return Ok(PlatformDocsSyncStatus {
                 synced: false,
@@ -137,13 +145,27 @@ pub async fn sync_platform_docs_from_base(server_url: &str) -> Result<PlatformDo
                 generated_at: existing.generated_at,
             });
         }
-        return Err(format!("Base docs bundle returned HTTP {}", resp.status()));
+        return Err(if !resp.status().is_success() {
+            format!("Base docs bundle returned HTTP {}", resp.status())
+        } else {
+            "Base does not expose /api/cli/v1/docs/bundle yet (update Base image to enable live docs sync).".to_string()
+        });
     }
 
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid platform docs JSON: {e}"))?;
+    let val: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(existing) = load_cached_platform_docs() {
+                return Ok(PlatformDocsSyncStatus {
+                    synced: false,
+                    doc_count: existing.docs.len(),
+                    source: "cache".to_string(),
+                    generated_at: existing.generated_at,
+                });
+            }
+            return Err(format!("Invalid platform docs JSON: {e}"));
+        }
+    };
 
     let generated_at = val
         .get("generated_at")
@@ -506,5 +528,68 @@ mod tests {
         assert!(!should_retrieve_platform_docs("How do I write a quicksort in Rust?", false));
         assert!(should_retrieve_platform_docs("How do I add auth and realtime sync?", false));
         assert!(should_retrieve_platform_docs("How should I structure my workout app backend?", true));
+    }
+
+    #[tokio::test]
+    async fn syncs_platform_docs_bundle_from_base_and_retrieves_from_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let root = std::env::temp_dir().join(format!("oalo_docs_sync_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let creds = serde_json::json!({
+            format!("{server_url}#-"): {
+                "cli": { "token": "oalo_cli_docs_tok", "saved_at": "2026-12-12T00:00:00Z" }
+            }
+        });
+        std::fs::write(root.join("credentials.json"), creds.to_string()).unwrap();
+        let _guard = crate::llama::with_test_oalo_home(root.clone());
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.contains("GET /api/cli/v1/docs/bundle"));
+            assert!(req.to_ascii_lowercase().contains("authorization: bearer oalo_cli_docs_tok"));
+
+            let body = serde_json::json!({
+                "generated_at": "2026-12-12T12:00:00Z",
+                "docs": [
+                    {
+                        "slug": "graph-gates",
+                        "title": "Permissioned Knowledge Graph Gates",
+                        "summary": "Attach attribute rules to graph edges so blocked branches never enter context.",
+                        "markdown": "# Graph Gates\nUse `oalo kg gate` to attach attribute switches to edges.",
+                        "related": [],
+                        "kind": "guide",
+                        "audience": "both"
+                    }
+                ]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let status = sync_platform_docs_from_base(&server_url).await.unwrap();
+        srv.await.unwrap();
+        assert!(status.synced);
+        assert_eq!(status.doc_count, 1);
+
+        let cached = load_cached_platform_docs().unwrap();
+        assert_eq!(cached.docs.len(), 1);
+        assert_eq!(cached.docs[0].slug, "graph-gates");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

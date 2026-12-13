@@ -2528,9 +2528,14 @@ conn.close()
         approve_harmony_plan(&repo_str).unwrap();
 
         // 3. Spin up local OpenAI mock server handling Research, Writer, AND Pre-Merge Critic Reviewer
+        let models_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let models_seen_bg = models_seen.clone();
         let reviewer_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reviewer_called_bg = reviewer_called.clone();
         let (base_url, stop) = spawn_mock_openai_server(move |req| {
+            if let Some(m) = req["model"].as_str() {
+                models_seen_bg.lock().unwrap().push(m.to_string());
+            }
             let msgs = req["messages"].as_array().cloned().unwrap_or_default();
             let sys = msgs.first().and_then(|m| m["content"].as_str()).unwrap_or("");
             let user = msgs.get(1).and_then(|m| m["content"].as_str()).unwrap_or("");
@@ -2610,6 +2615,17 @@ conn.close()
         let harness_spec = format!("cmd:{}", worker_script.to_string_lossy());
         sync_coord_reviewer_config(&repo_str, Some(&harness_spec)).unwrap();
 
+        // Assign a dedicated per-task model override to Task #2 so we verify multi-squad
+        // routing across 3 distinct seats: default executor (Task #1), per-task override (Task #2),
+        // and independent critic reviewer (pre-merge gate) — all 100% locally!
+        let board_ids = read_harmony_board(&repo_str, false);
+        set_task_model(
+            &repo_str,
+            board_ids.tasks[1].id,
+            Some(format!("local|{base_url}|specialist-writer-model")),
+        )
+        .unwrap();
+
         // 5. Run REAL `oalo-coord up` with isolated local worktrees!
         let up_out = Command::new(&coord_bin)
             .args([
@@ -2649,6 +2665,10 @@ conn.close()
             reviewer_called.load(std::sync::atomic::Ordering::Relaxed),
             "Independent pre-merge critic reviewer should have been invoked"
         );
+        let seen = models_seen.lock().unwrap();
+        assert!(seen.iter().any(|m| m == "mock-exec"), "Task #1 should route to default executor: {seen:?}");
+        assert!(seen.iter().any(|m| m == "specialist-writer-model"), "Task #2 should route to per-task specialist model: {seen:?}");
+        assert!(seen.iter().any(|m| m == "mock-critic"), "Pre-merge review should route to independent reviewer: {seen:?}");
 
         let final_board = read_harmony_board(&repo_str, false);
         assert_eq!(final_board.tasks.len(), 2);

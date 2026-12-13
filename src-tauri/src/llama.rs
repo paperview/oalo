@@ -1672,4 +1672,41 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn persists_runtime_prefs_and_inspects_hardware_cleanly() {
+        let root = std::env::temp_dir().join(format!("oalo_prefs_test_{}", uuid::Uuid::new_v4()));
+        let _guard = with_test_oalo_home(root.clone());
+
+        let hw = crate::hardware::inspect_hardware();
+        assert!(hw.total_ram_gb > 0.0);
+        assert!(hw.cpu_cores >= 1);
+
+        let initial = load_runtime_prefs();
+        assert!(initial.auto_start_last);
+        assert!(initial.last_model.is_none());
+
+        let updated = RuntimePrefs {
+            auto_start_last: true,
+            default_ctx_size: 0,
+            last_model: Some(LastLocalModel {
+                kind: "file".into(),
+                target: "/models/qwen3.gguf".into(),
+                display_name: "Qwen3 14B".into(),
+                quant: "Q4_K_M".into(),
+                port: 8080,
+                ctx_size: 0,
+            }),
+        };
+        save_runtime_prefs(&updated).unwrap();
+
+        let reloaded = load_runtime_prefs();
+        assert_eq!(reloaded.default_ctx_size, 0);
+        assert_eq!(
+            reloaded.last_model.as_ref().map(|m| m.display_name.as_str()),
+            Some("Qwen3 14B")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

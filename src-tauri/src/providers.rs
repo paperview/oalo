@@ -270,9 +270,7 @@ pub(crate) fn parse_credentials_json(raw: &str) -> Vec<ConnectedBaseInfo> {
 }
 
 fn read_connected_bases() -> Vec<ConnectedBaseInfo> {
-    let oalo_home = std::env::var("OALO_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".oalo"));
+    let oalo_home = crate::llama::oalo_home_dir();
 
     // 1. Primary store used by `oalo login`: ~/.oalo/credentials.json
     //    Shape: { "<serverUrl>#<appId|->": { "cli": { "token": "..." }, "sync": { "token": "..." } } }
@@ -360,7 +358,11 @@ pub async fn discover_environment() -> LocalEnvironment {
     let clis = cli_defs
         .into_iter()
         .map(|(id, name, cat)| {
-            let path = find_binary(id);
+            let path = if id == "oalo-coord" {
+                crate::harmony::resolve_coord_bin(None).ok()
+            } else {
+                find_binary(id)
+            };
             LocalCliTool {
                 id: id.to_string(),
                 name: name.to_string(),
@@ -394,9 +396,7 @@ pub fn read_cli_token_for_server(server_url: &str) -> Option<String> {
     if target.is_empty() {
         return None;
     }
-    let oalo_home = std::env::var("OALO_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".oalo"));
+    let oalo_home = crate::llama::oalo_home_dir();
     let raw = std::fs::read_to_string(oalo_home.join("credentials.json")).ok()?;
     let val = serde_json::from_str::<Value>(&raw).ok()?;
     let obj = val.as_object()?;
@@ -579,5 +579,74 @@ mod tests {
         assert!(cli_token_for_llm_base_url("http://127.0.0.1:8080/v1").is_none());
         assert!(cli_token_for_llm_base_url("https://api.openai.com/v1").is_none());
         assert!(cli_token_for_llm_base_url("not-a-url/api/cli/v1/llm/v1").is_none());
+    }
+
+    #[tokio::test]
+    async fn fetches_hosted_base_model_catalog_with_cli_bearer_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let root = std::env::temp_dir().join(format!("oalo_base_models_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let creds = serde_json::json!({
+            format!("{server_url}#-"): {
+                "cli": { "token": "oalo_cli_test_tok_999", "saved_at": "2026-12-12T00:00:00Z" }
+            }
+        });
+        std::fs::write(root.join("credentials.json"), creds.to_string()).unwrap();
+        let _guard = crate::llama::with_test_oalo_home(root.clone());
+
+        assert_eq!(
+            cli_token_for_llm_base_url(&format!("{server_url}/api/cli/v1/llm/v1")).as_deref(),
+            Some("oalo_cli_test_tok_999")
+        );
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.contains("GET /api/cli/v1/llm/v1/models"));
+            assert!(req.to_ascii_lowercase().contains("authorization: bearer oalo_cli_test_tok_999"));
+
+            let body = serde_json::json!({
+                "default_model": "gemini-2.5-flash",
+                "privacy_mode": "standard",
+                "data": [
+                    {
+                        "id": "gemini-2.5-flash",
+                        "label": "Gemini 2.5 Flash",
+                        "short_label": "Gemini Flash",
+                        "provider": "google",
+                        "context_window": 1000000,
+                        "vision": true,
+                        "is_default": true
+                    }
+                ]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let catalog = fetch_base_models(&server_url).await.unwrap();
+        srv.await.unwrap();
+
+        assert_eq!(catalog.default_model.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(catalog.privacy_mode, "standard");
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].id, "gemini-2.5-flash");
+        assert_eq!(catalog.models[0].context_window, Some(1_000_000));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

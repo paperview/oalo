@@ -1162,4 +1162,89 @@ mod tests {
         assert_eq!(pdf.category, "pdf");
         assert_eq!(pdf.content_type, "application/pdf");
     }
+
+    #[tokio::test]
+    async fn uploads_single_part_media_via_base_presign_and_s3_put() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://127.0.0.1:{}", addr.port());
+        let upload_put_url = format!("{server_url}/s3-put/clip.mp4");
+        let public_cdn_url = format!("{server_url}/media/clip.mp4");
+
+        let dir = std::env::temp_dir().join(format!("oalo_media_put_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("clip.mp4");
+        let payload = b"FAKE_MP4_BINARY_PAYLOAD_12345";
+        std::fs::write(&file_path, payload).unwrap();
+
+        let put_url_bg = upload_put_url.clone();
+        let pub_url_bg = public_cdn_url.clone();
+        let srv = tokio::spawn(async move {
+            // 1. POST /api/cli/v1/media/upload-url
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock1.read(&mut buf).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req1.contains("POST /api/cli/v1/media/upload-url"));
+            assert!(req1.to_ascii_lowercase().contains("authorization: bearer cli_tok_media"));
+            let body = json!({
+                "upload_url": put_url_bg,
+                "public_url": pub_url_bg,
+                "s3_key": "uploads/clip.mp4"
+            })
+            .to_string();
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock1.write_all(resp1.as_bytes()).await.unwrap();
+            sock1.shutdown().await.unwrap();
+
+            // 2. PUT /s3-put/clip.mp4
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let mut buf2 = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let k = sock2.read(&mut tmp).await.unwrap();
+                if k == 0 {
+                    break;
+                }
+                buf2.extend_from_slice(&tmp[..k]);
+                if buf2.windows(payload.len()).any(|w| w == payload) {
+                    break;
+                }
+            }
+            let req2 = String::from_utf8_lossy(&buf2);
+            assert!(req2.contains("PUT /s3-put/clip.mp4"));
+            assert!(req2.contains("FAKE_MP4_BINARY_PAYLOAD_12345"));
+            let resp2 = "HTTP/1.1 200 OK\r\nETag: \"etag-1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock2.write_all(resp2.as_bytes()).await.unwrap();
+            sock2.shutdown().await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let spec = QueuedFileSpec {
+            id: "f1".into(),
+            path: file_path.to_string_lossy().to_string(),
+            file_name: "clip.mp4".into(),
+            relative_path: "clip.mp4".into(),
+            ext: "mp4".into(),
+            content_type: "video/mp4".into(),
+            category: "video".into(),
+            size_bytes: payload.len() as u64,
+        };
+        let (pub_url, s3_key) = upload_single_part(&client, &server_url, "cli_tok_media", &spec)
+            .await
+            .unwrap();
+        srv.await.unwrap();
+
+        assert_eq!(pub_url, public_cdn_url);
+        assert_eq!(s3_key, "uploads/clip.mp4");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
