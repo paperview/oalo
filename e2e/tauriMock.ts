@@ -527,6 +527,7 @@ export async function installTauriMock(page: Page, options: TauriMockOptions) {
           return null;
         }
 
+        case "design_lock_repo":
         case "design_lock_to_repo": {
           return {
             written_files: [

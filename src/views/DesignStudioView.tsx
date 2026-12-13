@@ -74,6 +74,7 @@ interface DesignStudioViewProps {
   hasBase: boolean;
   baseModels?: BaseModelCatalog | null;
   initialSeed?: {
+    sessionId?: string;
     projectId?: string | null;
     kind?: "ui" | "scene3d";
     prompt?: string;
@@ -304,6 +305,16 @@ export function DesignStudioView({
               returnPrompt: initialSeed.returnPrompt || initialSeed.prompt,
               suggestions: initialSeed.suggestions || [],
             });
+          }
+          if (initialSeed.sessionId) {
+            try {
+              const exact = await loadDesignSession(initialSeed.sessionId);
+              setActiveSession(exact);
+              setSelectedArtboardId(exact.locked_artboard_id || exact.artboards[0]?.id || null);
+              return;
+            } catch {
+              // Fall back to matching or creating a canvas below
+            }
           }
           const matching = sessList.find(
             (s) =>

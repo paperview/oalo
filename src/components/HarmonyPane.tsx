@@ -52,6 +52,7 @@ import {
   type SquadMemberSpec,
 } from "../lib/tauri";
 import { analyzeVisualDesignGoal, type VisualDesignAnalysis } from "../lib/assistantActions";
+import { autoPickAndLogDesign } from "../lib/autoDesign";
 
 interface HarmonyPaneProps {
   project: ProjectRecord;
@@ -467,6 +468,29 @@ export function HarmonyPane({
       }
     }
     await runPlanNow(trimmed);
+  };
+
+  const handleAutoDesignAndPlan = async (goalPrompt: string) => {
+    if (!goalPrompt.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    setBanner("Auto-selecting visual direction & logging canvas to Design Studio…");
+    try {
+      const autoRes = await autoPickAndLogDesign(project, goalPrompt.trim());
+      setPendingDesignGate(null);
+      const enriched = `${goalPrompt.trim()}\n\n[Auto-Logged Design System: "${autoRes.winner.title}" saved in Design Studio ("${autoRes.session.title}") & locked in .oalo/design/DESIGN.md + theme.css — follow its tokens strictly]`;
+      setBanner(
+        `Logged "${autoRes.winner.title}" to Design Studio (${autoRes.writtenFiles.length} files locked) — drafting Harmony DAG…`,
+      );
+      setSubTab("logs");
+      await planHarmony(project.path, enriched);
+      setPrompt("");
+      refreshBoard();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const triggerDesignFirst = (overridePrompt?: string) => {
@@ -954,6 +978,15 @@ export function HarmonyPane({
                   className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-mint hover:bg-[var(--mint-btn-hover)] text-mint-ink text-[11px] font-semibold"
                 >
                   Open in Design Studio
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleAutoDesignAndPlan(pendingDesignGate.prompt)}
+                  className="px-2.5 py-1 rounded-full bg-card hover:bg-surface-2 border border-[var(--teal-border)] text-[11px] font-medium text-teal-eyebrow hover:text-ink disabled:opacity-40"
+                  title="Automatically lock a design contract and log it as a selectable Design Studio canvas before planning"
+                >
+                  Auto-Pick &amp; Log Design
                 </button>
                 <button
                   type="button"

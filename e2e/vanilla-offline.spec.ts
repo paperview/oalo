@@ -12,32 +12,36 @@ test.describe("Oalo Desktop — Vanilla Offline Mode (No Base)", () => {
     await installTauriMock(page, { mode: "vanilla", runtimeInstalled: true });
     await page.goto("/");
 
-    // Top-level navigation tabs are visible
-    await expect(page.getByRole("button", { name: /^Chat$/i })).toBeVisible();
-    await expect(page.getByRole("button", { name: /^Models$/i })).toBeVisible();
-    await expect(page.getByRole("button", { name: /^Design$/i })).toBeVisible();
-    await expect(page.getByRole("button", { name: /Harmony & Code/i })).toBeVisible();
+    // Top-level navigation tabs are visible (starts on Home hub)
+    const nav = page.locator("header nav");
+    await expect(nav.getByRole("button", { name: /^Home$/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Start Building Wizard/i })).toBeVisible();
+    await expect(nav.getByRole("button", { name: /^Chat$/i })).toBeVisible();
+    await expect(nav.getByRole("button", { name: /^Models$/i })).toBeVisible();
+    await expect(nav.getByRole("button", { name: /^Design$/i })).toBeVisible();
+    await expect(nav.getByRole("button", { name: /Harmony & Code/i })).toBeVisible();
 
     // No connected Base chip should claim a Base is online in vanilla mode
     await expect(page.getByText("acme-studio")).toHaveCount(0);
 
     // Cycle through every view cleanly
-    await page.getByRole("button", { name: /^Models$/i }).click();
+    await nav.getByRole("button", { name: /^Models$/i }).click();
     await expect(page.getByText(/Oalo Native Runtime/i)).toBeVisible();
 
-    await page.getByRole("button", { name: /^Design$/i }).click();
+    await nav.getByRole("button", { name: /^Design$/i }).click();
     await expect(page.getByText(/2D UI/i).first()).toBeVisible();
 
-    await page.getByRole("button", { name: /Harmony & Code/i }).click();
+    await nav.getByRole("button", { name: /Harmony & Code/i }).click();
     await expect(page.getByText("demo-fitness-app").first()).toBeVisible();
 
-    await page.getByRole("button", { name: /^Chat$/i }).click();
+    await nav.getByRole("button", { name: /^Chat$/i }).click();
     expect(errors).toEqual([]);
   });
 
   test("Local Chat streams once without doubled tokens or undefined fenced action blocks", async ({ page }) => {
     await installTauriMock(page, { mode: "vanilla" });
     await page.goto("/");
+    await page.getByRole("button", { name: /^Chat$/i }).click();
 
     // Verify local model is loaded and zero hosted Base models appear
     await expect(page.getByText(/Gemini 4 Argon/i)).toHaveCount(0);
@@ -130,7 +134,7 @@ test.describe("Oalo Desktop — Vanilla Offline Mode (No Base)", () => {
     await installTauriMock(page, { mode: "vanilla" });
     await page.goto("/");
 
-    await page.getByRole("button", { name: /^Design$/i }).click();
+    await page.locator("header nav").getByRole("button", { name: /^Design$/i }).click();
     await expect(page.getByRole("button", { name: /\+ 2D UI/i })).toBeVisible();
     await expect(page.getByRole("button", { name: /\+ 3D Scene/i })).toBeVisible();
 
@@ -159,6 +163,7 @@ test.describe("Oalo Desktop — Vanilla Offline Mode (No Base)", () => {
     });
 
     await page.goto("/");
+    await page.getByRole("button", { name: /^Chat$/i }).click();
 
     // 1. Chat shows Design Canvas toggle active by default
     await expect(page.getByRole("button", { name: /Design Canvas/i })).toBeVisible();
@@ -199,5 +204,40 @@ test.describe("Oalo Desktop — Vanilla Offline Mode (No Base)", () => {
 
     await returnBtn.click();
     await expect(harmonyInput).toHaveValue(/Locked Design System:/i);
+  });
+
+  test("Home hub & Start Building Wizard auto-logs design decisions into a selectable Design Studio canvas", async ({
+    page,
+  }) => {
+    await installTauriMock(page, { mode: "vanilla" });
+    await page.goto("/");
+
+    // Home landing shows starter wizard CTA + tracked app
+    await expect(page.getByText("demo-fitness-app").first()).toBeVisible();
+    await page.getByRole("button", { name: /Start Building Wizard/i }).click();
+
+    // Step 1: Enter a visual goal
+    await page.locator("textarea").first().fill("Build a sleek dark workout analytics dashboard");
+    await page.getByRole("button", { name: /^Next$/i }).click();
+
+    // Step 2: Pick Auto (Hands-Off) mode -> advances to Step 3 with Auto-pick & log pre-selected
+    await page.getByRole("button", { name: /Auto \(Hands-Off\)/i }).click();
+    await page.getByRole("button", { name: /^Next$/i }).click();
+
+    // Step 3: Auto-Log Design & Launch Harmony
+    await page.getByRole("button", { name: /Auto-Log Design & Launch Harmony/i }).click();
+
+    // Lands in Harmony with the auto-logged design system reference
+    const harmonyInput = page.locator('input[placeholder*="Describe a feature or refactor"]');
+    await expect(harmonyInput).toHaveValue(/Auto-Logged Design System:/i);
+
+    // Go back to Home -> the auto-logged Design Studio canvas is listed & selectable!
+    await page.getByRole("button", { name: /^Home$/i }).click();
+    const loggedCanvasBtn = page.getByRole("button", { name: /Auto · demo-fitness-app/i }).first();
+    await expect(loggedCanvasBtn).toBeVisible();
+    await loggedCanvasBtn.click();
+
+    // Opens directly into Design Studio on that exact auto-logged canvas
+    await expect(page.getByText(/Auto · demo-fitness-app/i).first()).toBeVisible();
   });
 });

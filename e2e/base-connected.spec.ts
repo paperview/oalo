@@ -29,6 +29,7 @@ test.describe("Oalo Desktop — Base-Connected Mode", () => {
   test("exposes Oalo Base hosted models in Chat and opens Data Import modal (CSV / Folder / SQL)", async ({ page }) => {
     await installTauriMock(page, { mode: "base" });
     await page.goto("/");
+    await page.getByRole("button", { name: /^Chat$/i }).click();
 
     // Open Chat's custom model picker popover and verify Hosted Base model appears
     await page.getByRole("button", { name: /Qwen3-14B-Q4_K_M\.gguf/i }).first().click();

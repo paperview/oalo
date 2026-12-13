@@ -4,6 +4,7 @@ import {
   Cloud,
   Cpu,
   GitBranch,
+  Home,
   MessageSquare,
   Moon,
   Palette,
@@ -21,6 +22,7 @@ import {
   getLocalEnvironment,
   installOaloCli,
   listBaseModels,
+  listProjects,
   setKeepInTray,
   syncPlatformDocs,
   type BaseBridgeStatus,
@@ -28,20 +30,23 @@ import {
   type HardwareInfo,
   type LocalEnvironment,
   type ManagedLlamaStatus,
+  type ProjectRecord,
 } from "./lib/tauri";
 import type { AssistantActionCard } from "./lib/assistantActions";
+import { HomeView } from "./views/HomeView";
 import { LocalChatView } from "./views/LocalChatView";
 import { ModelsView } from "./views/ModelsView";
 import { DesignStudioView } from "./views/DesignStudioView";
 import { WorkbenchView } from "./views/WorkbenchView";
 import { BaseUpgradeModal } from "./components/BaseUpgradeModal";
 import { BaseDataImportModal } from "./components/BaseDataImportModal";
+import { StartBuildingWizard, type WizardLaunchAction } from "./components/StartBuildingWizard";
 
-type NavTab = "chat" | "models" | "design" | "workbench";
+type NavTab = "home" | "chat" | "models" | "design" | "workbench";
 type ThemeMode = "dark" | "light";
 
 export function App() {
-  const [tab, setTab] = useState<NavTab>("chat");
+  const [tab, setTab] = useState<NavTab>("home");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("oalo-theme");
@@ -54,6 +59,8 @@ export function App() {
   const [keepInTray, setKeepInTrayState] = useState(true);
   const [baseModalOpen, setBaseModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardProjects, setWizardProjects] = useState<ProjectRecord[]>([]);
   const [activeBaseUrl, setActiveBaseUrl] = useState<string | null>(() => {
     try {
       return localStorage.getItem("oalo-active-base-url");
@@ -63,6 +70,7 @@ export function App() {
   });
   const [baseModels, setBaseModels] = useState<BaseModelCatalog | null>(null);
   const [designSeed, setDesignSeed] = useState<{
+    sessionId?: string;
     projectId?: string | null;
     kind?: "ui" | "scene3d";
     prompt?: string;
@@ -117,6 +125,9 @@ export function App() {
       if (e.key === "b" || e.key === "B") {
         e.preventDefault();
         setSidebarOpen((v) => !v);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        setTab("home");
       } else if (e.key === "1") {
         e.preventDefault();
         setTab("chat");
@@ -212,6 +223,34 @@ export function App() {
     },
     [],
   );
+
+  const openStartWizard = useCallback(() => {
+    listProjects()
+      .then(setWizardProjects)
+      .catch(() => {});
+    setWizardOpen(true);
+  }, []);
+
+  const handleWizardLaunch = useCallback((action: WizardLaunchAction) => {
+    if (action.mode === "design_handoff") {
+      setDesignSeed({
+        projectId: action.projectId,
+        kind: action.designKind || "ui",
+        prompt: action.prompt,
+        suggestions: action.suggestions,
+        source: "harmony",
+        returnPrompt: action.prompt,
+      });
+      setTab("design");
+    } else {
+      setWorkbenchIntent({
+        projectId: action.projectId,
+        mode: "harmony",
+        prompt: action.prompt,
+      });
+      setTab("workbench");
+    }
+  }, []);
 
   const oaloCli = (env?.clis || []).find((c) => c.id === "oalo") || null;
 
@@ -312,6 +351,7 @@ export function App() {
         <nav className="flex items-center gap-0.5 bg-code/90 p-[3px] rounded-full border border-hairline">
           {(
             [
+              { id: "home", label: "Home", Icon: Home, shortcut: "⌘0" },
               { id: "chat", label: "Chat", Icon: MessageSquare, shortcut: "⌘1" },
               { id: "models", label: "Models", Icon: Cpu, shortcut: "⌘2" },
               { id: "design", label: "Design", Icon: Palette, shortcut: "⌘3" },
@@ -488,6 +528,29 @@ export function App() {
 
       {/* Main Content */}
       <main className="flex-1 min-h-0 overflow-hidden bg-canvas">
+        {tab === "home" && (
+          <HomeView
+            servers={env?.servers || []}
+            llama={llama}
+            clis={env?.clis || []}
+            connectedBase={connectedBase}
+            onOpenWizard={openStartWizard}
+            onGoToTab={(next) => setTab(next)}
+            onOpenDesignSession={(opts) => {
+              setDesignSeed({
+                sessionId: opts.sessionId,
+                projectId: opts.projectId,
+                kind: opts.kind,
+              });
+              setTab("design");
+            }}
+            onOpenHarmonyProject={(projectId) => {
+              setWorkbenchIntent({ projectId, mode: "harmony" });
+              setTab("workbench");
+            }}
+            onOpenBaseModal={() => setBaseModalOpen(true)}
+          />
+        )}
         {tab === "chat" && (
           <LocalChatView
             sidebarOpen={sidebarOpen}
@@ -588,6 +651,20 @@ export function App() {
         servers={env?.servers || []}
         llama={llama}
         onOpenBaseModal={() => setBaseModalOpen(true)}
+      />
+
+      <StartBuildingWizard
+        open={wizardOpen}
+        projects={wizardProjects}
+        servers={env?.servers || []}
+        llama={llama}
+        clis={env?.clis || []}
+        baseModels={baseModels}
+        onClose={() => setWizardOpen(false)}
+        onProjectAdded={(p) =>
+          setWizardProjects((prev) => (prev.some((x) => x.id === p.id) ? prev : [p, ...prev]))
+        }
+        onLaunch={handleWizardLaunch}
       />
     </div>
   );
