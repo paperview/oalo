@@ -212,7 +212,8 @@ test.describe("Oalo Desktop — Vanilla Offline Mode (No Base)", () => {
     await installTauriMock(page, { mode: "vanilla" });
     await page.goto("/");
 
-    // Home landing shows starter wizard CTA + tracked app
+    // Home landing shows 2-step Design Language -> Start Building path + tracked app
+    await expect(page.getByText(/Establish a Design Language/i)).toBeVisible();
     await expect(page.getByText("demo-fitness-app").first()).toBeVisible();
     await page.getByRole("button", { name: /Start Building Wizard/i }).click();
 
@@ -220,24 +221,31 @@ test.describe("Oalo Desktop — Vanilla Offline Mode (No Base)", () => {
     await page.locator("textarea").first().fill("Build a sleek dark workout analytics dashboard");
     await page.getByRole("button", { name: /^Next$/i }).click();
 
-    // Step 2: Pick Auto (Hands-Off) mode -> advances to Step 3 with Auto-pick & log pre-selected
+    // Step 2: Pick Auto (Hands-Off) mode -> advances to Step 3 with Auto-Log pre-selected
     await page.getByRole("button", { name: /Auto \(Hands-Off\)/i }).click();
     await page.getByRole("button", { name: /^Next$/i }).click();
 
-    // Step 3: Auto-Log Design & Launch Harmony
-    await page.getByRole("button", { name: /Auto-Log Design & Launch Harmony/i }).click();
+    // Step 3: Verify Design Language awareness (offer to create first + Fresh Direction option)
+    await expect(page.getByText(/No Design Language locked yet/i)).toBeVisible();
+    await expect(page.getByRole("button", { name: /Create Design Language first/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Auto-Log \(Fresh Direction/i })).toBeVisible();
 
-    // Lands in Harmony with the auto-logged design system reference
+    // Click Auto-Log Starter & Launch Harmony
+    await page.getByRole("button", { name: /Auto-Log Starter & Launch Harmony/i }).click();
+
+    // Lands in Harmony with the auto-logged starter design language directive
     const harmonyInput = page.locator('input[placeholder*="Describe a feature or refactor"]');
-    await expect(harmonyInput).toHaveValue(/Auto-Logged Design System:/i);
+    await expect(harmonyInput).toHaveValue(/Auto-Logged Starter Design Language:/i);
 
     // Go back to Home -> the auto-logged Design Studio canvas is listed & selectable!
     await page.getByRole("button", { name: /^Home$/i }).click();
-    const loggedCanvasBtn = page.getByRole("button", { name: /Auto · demo-fitness-app/i }).first();
+    const loggedCanvasBtn = page
+      .getByRole("button", { name: /Auto \(Starter\) · demo-fitness-app/i })
+      .first();
     await expect(loggedCanvasBtn).toBeVisible();
     await loggedCanvasBtn.click();
 
     // Opens directly into Design Studio on that exact auto-logged canvas
-    await expect(page.getByText(/Auto · demo-fitness-app/i).first()).toBeVisible();
+    await expect(page.getByText(/Auto \(Starter\) · demo-fitness-app/i).first()).toBeVisible();
   });
 });

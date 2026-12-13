@@ -20,6 +20,8 @@ import {
   listHarmonySkills,
   pickRepositoryFolder,
   saveHarmonySquad,
+  scanAllProjects,
+  type AppFingerprint,
   type BaseModelCatalog,
   type HarmonySkillInfo,
   type HarmonySquadConfig,
@@ -36,6 +38,7 @@ export interface WizardLaunchAction {
   mode: "design_handoff" | "harmony";
   projectId: string;
   prompt: string;
+  autonomy?: "guided" | "auto";
   designKind?: "ui" | "scene3d";
   suggestions?: string[];
   autoDesignedSessionId?: string;
@@ -55,7 +58,7 @@ interface StartBuildingWizardProps {
 }
 
 type AutonomyMode = "guided" | "auto";
-type DesignChoice = "review_canvas" | "auto_log" | "skip";
+type DesignChoice = "review_canvas" | "auto_log" | "auto_fresh" | "skip";
 
 interface ModelOption {
   value: string;
@@ -127,6 +130,7 @@ export function StartBuildingWizard({
     verify_cmd: null,
   });
   const [skills, setSkills] = useState<HarmonySkillInfo[]>([]);
+  const [fingerprints, setFingerprints] = useState<Record<string, AppFingerprint>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -134,6 +138,10 @@ export function StartBuildingWizard({
     () => projects.find((p) => p.id === projectId) || projects[0] || null,
     [projects, projectId],
   );
+  const selectedFingerprint = selectedProject ? fingerprints[selectedProject.id] || null : null;
+  const existingDesignName = selectedFingerprint?.has_design_system
+    ? selectedFingerprint.design_system_name || "Locked Design Language"
+    : null;
 
   const visualAnalysis = useMemo(() => analyzeVisualDesignGoal(goal), [goal]);
 
@@ -195,6 +203,13 @@ export function StartBuildingWizard({
       setProjectId(projects[0].id);
     }
     getHarmonySquad().then(setSquad).catch(() => {});
+    scanAllProjects()
+      .then((fps) => {
+        const map: Record<string, AppFingerprint> = {};
+        for (const fp of fps) map[fp.project_id] = fp;
+        setFingerprints(map);
+      })
+      .catch(() => {});
   }, [open, projects, projectId]);
 
   useEffect(() => {
@@ -279,20 +294,25 @@ export function StartBuildingWizard({
           mode: "design_handoff",
           projectId: selectedProject.id,
           prompt: cleanGoal,
+          autonomy,
           designKind: kind,
           suggestions,
         });
         return;
       }
 
-      if (designChoice === "auto_log") {
-        const autoRes = await autoPickAndLogDesign(selectedProject, cleanGoal);
-        const enrichedPrompt = `${cleanGoal}\n\n[Auto-Logged Design System: "${autoRes.winner.title}" saved in Design Studio ("${autoRes.session.title}") & locked in .oalo/design/DESIGN.md + theme.css — follow its tokens strictly]`;
+      if (designChoice === "auto_log" || designChoice === "auto_fresh") {
+        const autoRes = await autoPickAndLogDesign(selectedProject, cleanGoal, {
+          languageMode: designChoice === "auto_fresh" ? "fresh" : "follow",
+          existingDesignSystemName: existingDesignName,
+        });
+        const enrichedPrompt = `${cleanGoal}\n\n${autoRes.promptDirective}`;
         onClose();
         onLaunch({
           mode: "harmony",
           projectId: selectedProject.id,
           prompt: enrichedPrompt,
+          autonomy,
           autoDesignedSessionId: autoRes.session.id,
           autoDesignedTitle: autoRes.winner.title,
         });
@@ -304,6 +324,7 @@ export function StartBuildingWizard({
         mode: "harmony",
         projectId: selectedProject.id,
         prompt: cleanGoal,
+        autonomy,
       });
     } catch (e) {
       setError(String(e));
@@ -615,9 +636,50 @@ export function StartBuildingWizard({
 
           {step === 3 && (
             <div className="space-y-3">
-              <div className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-muted">
-                How should visual design decisions be handled?
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-muted">
+                  How should visual design decisions be handled?
+                </div>
+                {existingDesignName ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--status-ok-bg)] border border-[var(--status-ok-border)] font-mono text-[10px] text-ok">
+                    <Check className="w-3 h-3" />
+                    Design Language: {existingDesignName}
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full bg-surface-2 border border-hairline font-mono text-[10px] text-ink-muted">
+                    No Design Language locked yet
+                  </span>
+                )}
               </div>
+
+              {!existingDesignName && selectedProject && (
+                <div className="rounded-xl border border-[var(--teal-border)] bg-[var(--teal-soft)]/40 px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="text-[11px] text-ink-secondary">
+                    No Design Language is locked for <strong>{selectedProject.name}</strong> yet.
+                    Set one in Design Studio first, or let Auto-Log generate &amp; lock a starter
+                    language for you.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onLaunch({
+                        mode: "design_handoff",
+                        projectId: selectedProject.id,
+                        prompt: goal.trim() || `Design language for ${selectedProject.name}`,
+                        autonomy,
+                        designKind: visualAnalysis.kind,
+                        suggestions: visualAnalysis.suggestions,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-card hover:bg-surface-2 border border-[var(--teal-border)] text-[11px] font-medium text-teal-eyebrow shrink-0"
+                  >
+                    <Palette className="w-3 h-3" />
+                    Create Design Language first
+                  </button>
+                </div>
+              )}
+
               <div className="space-y-2.5">
                 <button
                   type="button"
@@ -634,13 +696,13 @@ export function StartBuildingWizard({
                       Review &amp; iterate in Design Studio first
                     </span>
                     <span className="px-2 py-0.5 rounded-full bg-card border border-hairline font-mono text-[10px] text-teal-eyebrow">
-                      {visualAnalysis.kind === "scene3d" ? "3D Scene Canvas" : "2D UI Canvas"}
+                      Pauses · {visualAnalysis.kind === "scene3d" ? "3D Scene" : "2D UI"}
                     </span>
                   </div>
                   <p className="mt-1 text-[11px] text-ink-secondary">
-                    Opens the infinite canvas pre-seeded with suggested directions. Fork variations,
-                    tweak palettes or 3D lighting, lock the winner, and bounce straight back into
-                    Harmony.
+                    Opens the infinite canvas pre-seeded with suggested directions
+                    {existingDesignName ? ` aligned to "${existingDesignName}"` : ""}. Fork
+                    variations, lock the winner, and bounce straight back into Harmony.
                   </p>
                 </button>
 
@@ -656,18 +718,54 @@ export function StartBuildingWizard({
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-2 text-xs font-semibold text-ink">
                       <Sparkles className="w-4 h-4 text-teal-bright" />
-                      Auto-pick &amp; log design decisions to Design Studio
+                      {existingDesignName
+                        ? `Auto-Log (Follow "${existingDesignName}")`
+                        : "Auto-Log (Create & Lock Starter Language)"}
                     </span>
                     <span className="px-2 py-0.5 rounded-full bg-card border border-hairline font-mono text-[10px] text-ok">
-                      Editable later
+                      No pause · Editable later
                     </span>
                   </div>
                   <p className="mt-1 text-[11px] text-ink-secondary">
-                    Automatically locks a cohesive visual contract into{" "}
-                    <code className="font-mono text-teal-eyebrow">.oalo/design/</code> AND logs
-                    the winning direction + alternatives as a real Design Studio canvas for{" "}
-                    <strong>{selectedProject?.name || "this app"}</strong> so you can refine it
-                    anytime.
+                    {existingDesignName ? (
+                      <>
+                        Stays strictly on-brand with your locked{" "}
+                        <code className="font-mono text-teal-eyebrow">.oalo/design/</code> tokens
+                        AND logs the screen decisions as an editable Design Studio canvas.
+                      </>
+                    ) : (
+                      <>
+                        Auto-generates and locks a starter Design Language into{" "}
+                        <code className="font-mono text-teal-eyebrow">.oalo/design/</code> AND logs
+                        all variations as a real Design Studio canvas for{" "}
+                        <strong>{selectedProject?.name || "this app"}</strong>.
+                      </>
+                    )}
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setDesignChoice("auto_fresh")}
+                  className={`w-full text-left rounded-xl p-3.5 border transition-all ${
+                    designChoice === "auto_fresh"
+                      ? "border-[var(--teal-border)] bg-[var(--teal-soft)]/70"
+                      : "border-hairline bg-surface-2/40 hover:border-hairline-strong"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2 text-xs font-semibold text-ink">
+                      <Wand2 className="w-4 h-4 text-teal-bright" />
+                      Auto-Log (Fresh Direction · Ignore Design Language)
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-card border border-hairline font-mono text-[10px] text-ink-muted">
+                      Standalone canvas
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-ink-secondary">
+                    Explores a fresh aesthetic unconstrained by your current Design Language and
+                    logs it in Design Studio without overwriting global{" "}
+                    <code className="font-mono text-teal-eyebrow">.oalo/design/</code> tokens.
                   </p>
                 </button>
 
@@ -732,8 +830,12 @@ export function StartBuildingWizard({
               {designChoice === "review_canvas"
                 ? "Begin in Design Studio"
                 : designChoice === "auto_log"
-                  ? "Auto-Log Design & Launch Harmony"
-                  : "Begin in Harmony"}
+                  ? existingDesignName
+                    ? "Log On-Brand & Launch Harmony"
+                    : "Auto-Log Starter & Launch Harmony"
+                  : designChoice === "auto_fresh"
+                    ? "Log Fresh Direction & Launch"
+                    : "Begin in Harmony"}
             </button>
           )}
         </div>

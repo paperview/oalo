@@ -23,6 +23,7 @@ import {
   installOaloCli,
   listBaseModels,
   listProjects,
+  scanAllProjects,
   setKeepInTray,
   syncPlatformDocs,
   type BaseBridgeStatus,
@@ -32,7 +33,11 @@ import {
   type ManagedLlamaStatus,
   type ProjectRecord,
 } from "./lib/tauri";
-import type { AssistantActionCard } from "./lib/assistantActions";
+import {
+  analyzeVisualDesignGoal,
+  type AssistantActionCard,
+} from "./lib/assistantActions";
+import { autoPickAndLogDesign } from "./lib/autoDesign";
 import { HomeView } from "./views/HomeView";
 import { LocalChatView } from "./views/LocalChatView";
 import { ModelsView } from "./views/ModelsView";
@@ -210,11 +215,65 @@ export function App() {
         });
         setTab("workbench");
       } else if (action.type === "plan_harmony") {
+        const basePrompt = action.prompt || action.title;
+        if (action.designMode === "canvas") {
+          const analysis = analyzeVisualDesignGoal(basePrompt);
+          setDesignSeed({
+            projectId,
+            kind: analysis.isVisual ? analysis.kind : "ui",
+            prompt: basePrompt,
+            suggestions: analysis.suggestions.length > 0 ? analysis.suggestions : action.suggestions,
+            source: "harmony",
+            returnPrompt: basePrompt,
+          });
+          setTab("design");
+          return;
+        }
+        if (action.designMode === "auto_on_brand" || action.designMode === "auto_fresh") {
+          void (async () => {
+            try {
+              const [projs, fps] = await Promise.all([
+                listProjects().catch(() => [] as ProjectRecord[]),
+                scanAllProjects().catch(() => []),
+              ]);
+              const target =
+                projs.find((p) => p.id === projectId) || projs[0] || null;
+              if (target) {
+                const fp = fps.find((f) => f.project_id === target.id);
+                const existingName = fp?.has_design_system
+                  ? fp.design_system_name || "Locked Design Language"
+                  : null;
+                const autoRes = await autoPickAndLogDesign(target, basePrompt, {
+                  languageMode: action.designMode === "auto_fresh" ? "fresh" : "follow",
+                  existingDesignSystemName: existingName,
+                });
+                setWorkbenchIntent({
+                  projectId: target.id,
+                  mode: "harmony",
+                  title: action.title,
+                  prompt: `${basePrompt}\n\n${autoRes.promptDirective}`,
+                });
+                setTab("workbench");
+                return;
+              }
+            } catch {
+              // Fall through to opening Harmony directly
+            }
+            setWorkbenchIntent({
+              projectId,
+              mode: "harmony",
+              title: action.title,
+              prompt: basePrompt,
+            });
+            setTab("workbench");
+          })();
+          return;
+        }
         setWorkbenchIntent({
           projectId,
           mode: "harmony",
           title: action.title,
-          prompt: action.prompt || action.title,
+          prompt: basePrompt,
         });
         setTab("workbench");
       } else if (action.type === "open_base") {

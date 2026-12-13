@@ -470,17 +470,33 @@ export function HarmonyPane({
     await runPlanNow(trimmed);
   };
 
-  const handleAutoDesignAndPlan = async (goalPrompt: string) => {
+  const handleAutoDesignAndPlan = async (
+    goalPrompt: string,
+    languageMode: "follow" | "fresh" = "follow",
+  ) => {
     if (!goalPrompt.trim() || busy) return;
     setBusy(true);
     setError(null);
-    setBanner("Auto-selecting visual direction & logging canvas to Design Studio…");
+    setBanner(
+      languageMode === "fresh"
+        ? "Auto-selecting fresh visual direction & logging standalone canvas to Design Studio…"
+        : hasDesignSystem
+          ? `Logging on-brand screen decisions ("${designSystemName || "Locked Design Language"}") to Design Studio…`
+          : "Auto-selecting starter Design Language & logging canvas to Design Studio…",
+    );
     try {
-      const autoRes = await autoPickAndLogDesign(project, goalPrompt.trim());
+      const autoRes = await autoPickAndLogDesign(project, goalPrompt.trim(), {
+        languageMode,
+        existingDesignSystemName: hasDesignSystem
+          ? designSystemName || "Locked Design Language"
+          : null,
+      });
       setPendingDesignGate(null);
-      const enriched = `${goalPrompt.trim()}\n\n[Auto-Logged Design System: "${autoRes.winner.title}" saved in Design Studio ("${autoRes.session.title}") & locked in .oalo/design/DESIGN.md + theme.css — follow its tokens strictly]`;
+      const enriched = `${goalPrompt.trim()}\n\n${autoRes.promptDirective}`;
       setBanner(
-        `Logged "${autoRes.winner.title}" to Design Studio (${autoRes.writtenFiles.length} files locked) — drafting Harmony DAG…`,
+        autoRes.createdStarterLanguage
+          ? `Logged starter Design Language "${autoRes.winner.title}" (${autoRes.writtenFiles.length} files locked) — drafting Harmony DAG…`
+          : `Logged "${autoRes.session.title}" to Design Studio — drafting Harmony DAG…`,
       );
       setSubTab("logs");
       await planHarmony(project.path, enriched);
@@ -982,11 +998,20 @@ export function HarmonyPane({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => handleAutoDesignAndPlan(pendingDesignGate.prompt)}
+                  onClick={() => handleAutoDesignAndPlan(pendingDesignGate.prompt, "follow")}
                   className="px-2.5 py-1 rounded-full bg-card hover:bg-surface-2 border border-[var(--teal-border)] text-[11px] font-medium text-teal-eyebrow hover:text-ink disabled:opacity-40"
-                  title="Automatically lock a design contract and log it as a selectable Design Studio canvas before planning"
+                  title="Automatically follow your locked Design Language (or lock a starter one) and log a selectable Design Studio canvas"
                 >
-                  Auto-Pick &amp; Log Design
+                  {hasDesignSystem ? "Auto-Log (On-Brand)" : "Auto-Pick & Log Design"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleAutoDesignAndPlan(pendingDesignGate.prompt, "fresh")}
+                  className="px-2.5 py-1 rounded-full bg-card hover:bg-surface-2 border border-hairline text-[11px] text-ink-secondary hover:text-ink disabled:opacity-40"
+                  title="Ignore existing Design Language and log a fresh standalone canvas in Design Studio"
+                >
+                  Auto-Log (Fresh)
                 </button>
                 <button
                   type="button"

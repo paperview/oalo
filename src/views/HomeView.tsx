@@ -96,6 +96,12 @@ export function HomeView({
     (llama?.running ? 1 : 0);
   const installedClis = clis.filter((c) => c.category === "agent" && c.installed);
   const hasActivity = projects.length > 0 || designs.length > 0 || chats.length > 0 || threads.length > 0;
+  const lockedLanguageEntry = projects
+    .map((p) => ({ project: p, fp: fingerprints[p.id] }))
+    .find((x) => x.fp?.has_design_system);
+  const lockedLanguageDesign = lockedLanguageEntry
+    ? designs.find((d) => d.project_id === lockedLanguageEntry.project.id)
+    : undefined;
 
   return (
     <div className="h-full overflow-y-auto oalo-horizon">
@@ -138,6 +144,76 @@ export function HomeView({
                 <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
               </button>
             </div>
+          </div>
+
+          {/* Guided 2-Step Path: Step 1 Design Language -> Step 2 Start Building */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() =>
+                onOpenDesignSession({
+                  sessionId: lockedLanguageDesign?.id,
+                  projectId: lockedLanguageEntry?.project.id ?? projects[0]?.id ?? null,
+                  kind: "ui",
+                })
+              }
+              className={`text-left rounded-2xl border p-3.5 flex items-center justify-between gap-3 transition-all group ${
+                lockedLanguageEntry
+                  ? "border-[var(--status-ok-border)] bg-[var(--status-ok-bg)]/40 hover:border-ok"
+                  : "border-[var(--teal-border)] bg-[var(--teal-soft)]/45 hover:bg-[var(--teal-soft)]"
+              }`}
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-teal-eyebrow">
+                    Step 1 · Optional
+                  </span>
+                  {lockedLanguageEntry ? (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-card border border-[var(--status-ok-border)] font-mono text-[9.5px] text-ok">
+                      <CheckCircle2 className="w-2.5 h-2.5" />
+                      Locked: {lockedLanguageEntry.fp?.design_system_name || "Design Language"}
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-0.2 rounded-full bg-card border border-hairline font-mono text-[9.5px] text-ink-muted">
+                      Not set yet
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs font-semibold text-ink">
+                  {lockedLanguageEntry ? "Edit Workspace Design Language" : "Establish a Design Language"}
+                </div>
+                <div className="text-[11px] text-ink-muted leading-snug">
+                  {lockedLanguageEntry
+                    ? "Auto builds stay on-brand automatically — open Design Studio to remix tokens anytime."
+                    : "Lock colors, type, and visual feel once so Auto & Harmony builds stay cohesive."}
+                </div>
+              </div>
+              <ArrowUpRight className="w-4 h-4 text-teal-bright shrink-0 group-hover:translate-x-0.5 transition-transform" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenWizard}
+              className="text-left rounded-2xl border border-hairline bg-surface-2/60 hover:bg-surface-2 hover:border-[var(--teal-border)] p-3.5 flex items-center justify-between gap-3 transition-all group"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-teal-eyebrow">
+                    Step 2 · Build
+                  </span>
+                  <span className="px-1.5 py-0.2 rounded-full bg-card border border-hairline font-mono text-[9.5px] text-ink-muted">
+                    Guided or Auto
+                  </span>
+                </div>
+                <div className="text-xs font-semibold text-ink">
+                  Start Building with Harmony Squads
+                </div>
+                <div className="text-[11px] text-ink-muted leading-snug">
+                  Pair parallel git worktrees with Canvas Design Gate, Auto On-Brand, or Fresh Direction.
+                </div>
+              </div>
+              <ArrowUpRight className="w-4 h-4 text-teal-bright shrink-0 group-hover:translate-x-0.5 transition-transform" />
+            </button>
           </div>
 
           {/* Starter Flow Cards */}

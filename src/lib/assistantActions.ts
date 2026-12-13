@@ -5,6 +5,9 @@ export type AssistantActionKind =
   | "plan_harmony"
   | "open_base";
 
+export type HarmonyCardRunMode = "guided" | "auto";
+export type HarmonyCardDesignMode = "canvas" | "auto_on_brand" | "auto_fresh" | "skip";
+
 export interface AssistantActionCard {
   type: AssistantActionKind;
   title: string;
@@ -13,6 +16,8 @@ export interface AssistantActionCard {
   reason?: string;
   suggestions?: string[];
   kind?: "ui" | "scene3d";
+  runMode?: HarmonyCardRunMode;
+  designMode?: HarmonyCardDesignMode;
 }
 
 export interface VisualDesignAnalysis {
