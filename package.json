@@ -1,7 +1,7 @@
 {
   "name": "oalo-desktop",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Oalo — Free, local-first AI chat & multi-agent coding workbench (macOS, Windows, Linux). Upgrade seamlessly to Oalo Base.",
   "type": "module",
   "scripts": {
