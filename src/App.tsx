@@ -675,6 +675,7 @@ export function App() {
             onOpenDesignForProject={(projectId, handoff) => {
               setDesignSeed({
                 projectId,
+                sessionId: handoff?.sessionId,
                 kind: handoff?.kind || "ui",
                 prompt: handoff?.prompt,
                 suggestions: handoff?.suggestions,

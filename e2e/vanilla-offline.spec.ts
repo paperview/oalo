@@ -191,11 +191,11 @@ test.describe("Oalo Desktop — Vanilla Offline Mode (No Base)", () => {
 
     // Design Gate pauses and offers 3D Scene Canvas + suggested directions
     await expect(page.getByText(/Design Gate: Lock a 3D Scene direction first/i)).toBeVisible();
-    await expect(page.getByRole("button", { name: /Open in Design Studio/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Open in Design Studio/i }).first()).toBeVisible();
     await expect(page.getByRole("button", { name: /Skip Gate & Plan Now/i })).toBeVisible();
 
     // 5. Open in Design Studio -> Lock winner -> Return to Harmony with locked design prompt
-    await page.getByRole("button", { name: /Open in Design Studio/i }).click();
+    await page.getByRole("button", { name: /Open in Design Studio/i }).first().click();
     await expect(page.getByText(/Harmony Design Gate/i)).toBeVisible();
 
     await page.getByRole("button", { name: /Lock/i }).first().click();
@@ -236,6 +236,12 @@ test.describe("Oalo Desktop — Vanilla Offline Mode (No Base)", () => {
     // Lands in Harmony with the auto-logged starter design language directive
     const harmonyInput = page.locator('input[placeholder*="Describe a feature or refactor"]');
     await expect(harmonyInput).toHaveValue(/Auto-Logged Starter Design Language:/i);
+
+    // The Harmony Graph itself displays the visual Design Origin node wired into Wave 1
+    const designNode = page.getByTestId("harmony-design-origin-node");
+    await expect(designNode).toBeVisible();
+    await expect(designNode.getByText(/design tokens → wave 1|Open in Design Studio/i).first()).toBeVisible();
+    await expect(designNode.getByRole("button", { name: /Open in Design Studio/i })).toBeVisible();
 
     // Go back to Home -> the auto-logged Design Studio canvas is listed & selectable!
     await page.getByRole("button", { name: /^Home$/i }).click();

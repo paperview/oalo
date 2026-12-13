@@ -60,6 +60,7 @@ interface WorkbenchViewProps {
   onOpenDesignForProject?: (
     projectId: string,
     handoff?: {
+      sessionId?: string;
       kind?: "ui" | "scene3d";
       prompt?: string;
       suggestions?: string[];
@@ -619,6 +620,7 @@ export function WorkbenchView({
             defaultVerifyCmd={selectedFp?.test_command || null}
             hasDesignSystem={Boolean(selectedFp?.has_design_system)}
             designSystemName={selectedFp?.design_system_name || null}
+            designSwatches={selectedFp?.design_swatches || []}
             seedPrompt={harmonySeedPrompt}
             onConsumeSeedPrompt={() => setHarmonySeedPrompt(null)}
             hasBase={hasBase}
