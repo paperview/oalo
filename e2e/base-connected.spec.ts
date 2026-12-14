@@ -19,11 +19,18 @@ test.describe("Oalo Desktop — Base-Connected Mode", () => {
     await page.getByRole("button", { name: /Start Bridge/i }).click();
     await expect(page.getByRole("button", { name: /Stop Bridge/i })).toBeVisible();
 
+    // Opt-in Diagnostics & Bug Report submits sanitized report to connected Base
+    await page.getByRole("button", { name: /Diagnostics & Bug Report/i }).click();
+    await page.locator('textarea[placeholder*="Sync API"]').fill("Sync API returned 502 on orders");
+    await page.getByRole("button", { name: /Send to Oalo Support/i }).click();
+    await expect(page.getByTestId("diag-status")).toContainText("diag_test_001");
+
     const invoked = await page.evaluate(() =>
       (window as any).__OALO_MOCK_STATE__.invoked.map((i: any) => i.cmd),
     );
     expect(invoked).toContain("start_base_bridge");
     expect(invoked).toContain("base_list_bots");
+    expect(invoked).toContain("diagnostics_submit_report");
   });
 
   test("exposes Oalo Base hosted models in Chat and opens Data Import modal (CSV / Folder / SQL)", async ({ page }) => {

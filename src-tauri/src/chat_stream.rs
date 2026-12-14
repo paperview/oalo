@@ -147,18 +147,26 @@ where
         http_req = http_req.bearer_auth(key);
     }
 
-    let resp = http_req
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach {}: {e}", req.base_url))?;
+    let resp = http_req.send().await.map_err(|e| {
+        let msg = format!("Could not reach {}: {e}", req.base_url);
+        crate::diagnostics::record_event("error", "chat", &msg, Some(&url), None, None);
+        msg
+    })?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "Server returned HTTP {status}: {}",
-            body.chars().take(300).collect::<String>()
-        ));
+        let snippet: String = body.chars().take(300).collect();
+        let msg = format!("Server returned HTTP {status}: {snippet}");
+        crate::diagnostics::record_event(
+            "error",
+            "chat",
+            &msg,
+            Some(&url),
+            Some(status.as_u16()),
+            Some(&snippet),
+        );
+        return Err(msg);
     }
 
     let mut stream = resp.bytes_stream();

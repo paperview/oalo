@@ -5,6 +5,7 @@ mod base_bots;
 mod chat_stream;
 mod data_import;
 mod design_studio;
+mod diagnostics;
 mod hardware;
 mod harmony;
 mod llama;
@@ -37,6 +38,12 @@ use design_studio::{
     delete_design_session, list_design_sessions, load_design_session, lock_design_to_repo,
     run_design_generate, save_design_session, DesignCanvasSession, DesignGenerateRequest,
     DesignLockRepoRequest, DesignLockRepoResult, DesignSessionSummary,
+};
+use diagnostics::{
+    build_bundle as build_diagnostic_bundle, clear_events as clear_diagnostic_events,
+    list_events as list_diagnostic_events, record_event as record_diagnostic_event,
+    submit_report as submit_diagnostic_report, DiagnosticBundle, DiagnosticEvent,
+    SubmitDiagnosticResult,
 };
 use hardware::{inspect_hardware, HardwareInfo};
 use harmony::{
@@ -768,6 +775,57 @@ async fn local_run_command_cmd(
     local_run_command(&command, cwd.as_deref(), timeout_secs.unwrap_or(30)).await
 }
 
+#[tauri::command]
+fn diagnostics_list() -> Vec<DiagnosticEvent> {
+    list_diagnostic_events()
+}
+
+#[tauri::command]
+fn diagnostics_record(
+    severity: String,
+    category: String,
+    message: String,
+    endpoint: Option<String>,
+    status_code: Option<u16>,
+    detail: Option<String>,
+) -> DiagnosticEvent {
+    record_diagnostic_event(
+        &severity,
+        &category,
+        &message,
+        endpoint.as_deref(),
+        status_code,
+        detail.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn diagnostics_clear() {
+    clear_diagnostic_events();
+}
+
+#[tauri::command]
+fn diagnostics_export_bundle(
+    connected_base: Option<String>,
+    user_note: Option<String>,
+    include_logs: Option<bool>,
+) -> DiagnosticBundle {
+    build_diagnostic_bundle(
+        connected_base.as_deref(),
+        user_note.as_deref(),
+        include_logs.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+async fn diagnostics_submit_report(
+    server_url: String,
+    user_note: Option<String>,
+    include_logs: Option<bool>,
+) -> Result<SubmitDiagnosticResult, String> {
+    submit_diagnostic_report(&server_url, user_note.as_deref(), include_logs.unwrap_or(true)).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -946,6 +1004,11 @@ pub fn run() {
             local_search_files_cmd,
             local_base64_transform_cmd,
             local_run_command_cmd,
+            diagnostics_list,
+            diagnostics_record,
+            diagnostics_clear,
+            diagnostics_export_bundle,
+            diagnostics_submit_report,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Oalo")

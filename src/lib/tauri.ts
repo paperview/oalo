@@ -337,6 +337,34 @@ export interface LocalToolOutput {
   detected_kind?: string | null;
 }
 
+export interface DiagnosticEvent {
+  id: string;
+  at: string;
+  severity: "error" | "warning" | "info" | string;
+  category: string;
+  message: string;
+  endpoint?: string | null;
+  status_code?: number | null;
+  detail?: string | null;
+}
+
+export interface DiagnosticBundle {
+  app_version: string;
+  os: string;
+  arch: string;
+  generated_at: string;
+  connected_base: string | null;
+  user_note: string | null;
+  recent_events: DiagnosticEvent[];
+  bridge_log_tail?: string | null;
+  llama_log_tail?: string | null;
+}
+
+export interface SubmitDiagnosticResult {
+  report_id: string;
+  created_at?: string | null;
+}
+
 export interface StoredMessage {
   id: string;
   role: "user" | "assistant" | "system";
@@ -699,6 +727,45 @@ export const localRunCommand = (command: string, cwd?: string | null, timeoutSec
     command,
     cwd: cwd ?? null,
     timeoutSecs: timeoutSecs ?? 30,
+  });
+
+export const listDiagnostics = () => invoke<DiagnosticEvent[]>("diagnostics_list");
+export const recordDiagnostic = (params: {
+  severity?: "error" | "warning" | "info";
+  category: string;
+  message: string;
+  endpoint?: string | null;
+  statusCode?: number | null;
+  detail?: string | null;
+}) =>
+  invoke<DiagnosticEvent>("diagnostics_record", {
+    severity: params.severity || "error",
+    category: params.category,
+    message: params.message,
+    endpoint: params.endpoint ?? null,
+    statusCode: params.statusCode ?? null,
+    detail: params.detail ?? null,
+  });
+export const clearDiagnostics = () => invoke<void>("diagnostics_clear");
+export const exportDiagnosticBundle = (params: {
+  connectedBase?: string | null;
+  userNote?: string | null;
+  includeLogs?: boolean;
+}) =>
+  invoke<DiagnosticBundle>("diagnostics_export_bundle", {
+    connectedBase: params.connectedBase ?? null,
+    userNote: params.userNote ?? null,
+    includeLogs: params.includeLogs ?? true,
+  });
+export const submitDiagnosticReport = (params: {
+  serverUrl: string;
+  userNote?: string | null;
+  includeLogs?: boolean;
+}) =>
+  invoke<SubmitDiagnosticResult>("diagnostics_submit_report", {
+    serverUrl: params.serverUrl,
+    userNote: params.userNote ?? null,
+    includeLogs: params.includeLogs ?? true,
   });
 
 export const cancelChatStream = (requestId: string) =>

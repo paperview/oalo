@@ -1868,8 +1868,15 @@ export function LocalChatView({
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-canvas via-canvas/90 to-transparent pt-8 pb-4 px-5">
           <div className="pointer-events-auto max-w-[740px] mx-auto space-y-2">
             {errorMsg && (
-              <div className="px-3.5 py-2 rounded-xl bg-[var(--status-err-bg)] border border-[var(--status-err-border)] text-xs text-err">
-                {errorMsg}
+              <div className="px-3.5 py-2 rounded-xl bg-[var(--status-err-bg)] border border-[var(--status-err-border)] text-xs text-err flex items-center justify-between gap-3">
+                <span className="min-w-0 break-words">{errorMsg}</span>
+                <button
+                  type="button"
+                  onClick={onOpenBaseModal}
+                  className="text-[11px] font-mono underline hover:opacity-85 shrink-0"
+                >
+                  Report issue
+                </button>
               </div>
             )}
 

@@ -391,7 +391,7 @@ pub fn discover_environment_sync() -> LocalEnvironment {
 
 /// Read the stored `cli` token for a specific Base `server_url` from `~/.oalo/credentials.json`.
 /// Strictly internal to Rust — NEVER serialize or return this token to the WebView frontend.
-pub fn read_cli_token_for_server(server_url: &str) -> Option<String> {
+pub(crate) fn read_cli_token_for_server(server_url: &str) -> Option<String> {
     let target = server_url.trim().trim_end_matches('/');
     if target.is_empty() {
         return None;

@@ -456,6 +456,52 @@ export async function installTauriMock(page: Page, options: TauriMockOptions) {
             detected_kind: null,
           };
 
+        case "diagnostics_list":
+          return [
+            {
+              id: "ev_mock_1",
+              at: new Date().toISOString(),
+              severity: "error",
+              category: "sync_api",
+              message: "HTTP 502 from /api/sync/v1/orders",
+              endpoint: "POST /api/sync/v1/orders",
+              status_code: 502,
+              detail: null,
+            },
+          ];
+
+        case "diagnostics_record":
+          return {
+            id: "ev_mock_rec",
+            at: new Date().toISOString(),
+            severity: String(args.severity || "error"),
+            category: String(args.category || "ui"),
+            message: String(args.message || ""),
+            endpoint: args.endpoint || null,
+            status_code: args.statusCode || null,
+            detail: args.detail || null,
+          };
+
+        case "diagnostics_clear":
+          return null;
+
+        case "diagnostics_export_bundle":
+          return {
+            app_version: "0.1.4",
+            os: "macos",
+            arch: "aarch64",
+            generated_at: new Date().toISOString(),
+            connected_base: isBase ? "acme-studio.oalo.ai" : null,
+            user_note: args.userNote || null,
+            recent_events: [],
+          };
+
+        case "diagnostics_submit_report":
+          return {
+            report_id: "diag_test_001",
+            created_at: new Date().toISOString(),
+          };
+
         case "cancel_chat_stream":
           return null;
 

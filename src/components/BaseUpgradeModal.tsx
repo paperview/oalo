@@ -1,26 +1,36 @@
 import { useEffect, useState } from "react";
 import {
+  Bug,
+  Check,
+  ChevronDown,
+  ChevronRight,
   Cloud,
+  Copy,
   ExternalLink,
   Moon,
   Network,
   Play,
   Radio,
   Rocket,
+  Send,
   Smartphone,
   Square,
   Upload,
   X,
 } from "lucide-react";
 import {
+  exportDiagnosticBundle,
   installOaloCli,
   listBaseBots,
+  listDiagnostics,
   openExternalUrl,
   startBaseBridge,
   stopBaseBridge,
+  submitDiagnosticReport,
   type BaseBotInfo,
   type BaseBridgeStatus,
   type ConnectedBaseInfo,
+  type DiagnosticEvent,
 } from "../lib/tauri";
 
 interface BaseUpgradeModalProps {
@@ -52,6 +62,62 @@ export function BaseUpgradeModal({
   const [error, setError] = useState<string | null>(null);
   const [bots, setBots] = useState<BaseBotInfo[]>([]);
   const [loadingBots, setLoadingBots] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagEvents, setDiagEvents] = useState<DiagnosticEvent[]>([]);
+  const [diagNote, setDiagNote] = useState("");
+  const [diagIncludeLogs, setDiagIncludeLogs] = useState(true);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagCopied, setDiagCopied] = useState(false);
+  const [diagStatus, setDiagStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    listDiagnostics()
+      .then((evs) => setDiagEvents(evs))
+      .catch(() => setDiagEvents([]));
+  }, [open]);
+
+  const handleCopyDiagBundle = async () => {
+    setDiagBusy(true);
+    setDiagStatus(null);
+    setError(null);
+    try {
+      const bundle = await exportDiagnosticBundle({
+        connectedBase: activeBase?.server_url || null,
+        userNote: diagNote.trim() || null,
+        includeLogs: diagIncludeLogs,
+      });
+      await navigator.clipboard.writeText(JSON.stringify(bundle, null, 2));
+      setDiagCopied(true);
+      setDiagStatus("Copied sanitized diagnostic bundle to clipboard (tokens & home path redacted).");
+      setTimeout(() => setDiagCopied(false), 2200);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const handleSendDiagReport = async () => {
+    const targetUrl = activeBase?.server_url || bases[0]?.server_url;
+    if (!targetUrl) return;
+    setDiagBusy(true);
+    setDiagStatus(null);
+    setError(null);
+    try {
+      const res = await submitDiagnosticReport({
+        serverUrl: targetUrl,
+        userNote: diagNote.trim() || null,
+        includeLogs: diagIncludeLogs,
+      });
+      setDiagNote("");
+      setDiagStatus(`Sent to Oalo Support · Report ID: ${res.report_id}`);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setDiagBusy(false);
+    }
+  };
 
   const primaryBase = activeBase || bases[0] || null;
 
@@ -382,6 +448,100 @@ export function BaseUpgradeModal({
               </div>
             </div>
           )}
+
+          {/* Opt-in Diagnostics & Bug Report (zero silent tracking; tokens & usernames redacted) */}
+          <div className="rounded-xl border border-hairline bg-code/60 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setDiagOpen((v) => !v)}
+              className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-ink-secondary hover:text-ink transition-colors"
+            >
+              <span className="inline-flex items-center gap-2 font-medium">
+                <Bug className="w-3.5 h-3.5 text-teal-eyebrow" />
+                <span>Diagnostics &amp; Bug Report</span>
+                {diagEvents.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-[var(--status-warn-bg)] border border-[var(--status-warn-border)] font-mono text-[10px] text-warn">
+                    {diagEvents.length} recent
+                  </span>
+                )}
+              </span>
+              {diagOpen ? (
+                <ChevronDown className="w-3.5 h-3.5 text-ink-muted" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-ink-muted" />
+              )}
+            </button>
+
+            {diagOpen && (
+              <div className="px-3.5 pb-3.5 pt-2 border-t border-hairline space-y-2.5">
+                <p className="text-[11px] text-ink-muted leading-snug">
+                  Oalo Desktop never sends silent telemetry. If Sync API, Base connection, or local
+                  runtime misbehaves, copy or send a sanitized report (tokens &amp; home paths are
+                  automatically redacted).
+                </p>
+
+                <textarea
+                  rows={2}
+                  value={diagNote}
+                  onChange={(e) => setDiagNote(e.target.value)}
+                  placeholder="Optional: what were you trying to do? (e.g. Sync API returned 500 on /api/sync/v1/orders)"
+                  className="w-full rounded-lg bg-card border border-hairline px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-faint focus:outline-none focus:border-teal-bright resize-none"
+                />
+
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-ink-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={diagIncludeLogs}
+                    onChange={(e) => setDiagIncludeLogs(e.target.checked)}
+                    className="accent-teal-brand"
+                  />
+                  <span>Include last 40 sanitized bridge &amp; runtime log lines</span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={diagBusy}
+                    onClick={handleCopyDiagBundle}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-surface-2 hover:bg-surface-3 border border-hairline text-xs text-ink font-medium disabled:opacity-50"
+                  >
+                    {diagCopied ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-ok" />
+                        <span>Copied Bundle</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy Bug Bundle</span>
+                      </>
+                    )}
+                  </button>
+
+                  {Boolean(activeBase?.server_url || bases[0]?.server_url) && (
+                    <button
+                      type="button"
+                      disabled={diagBusy}
+                      onClick={handleSendDiagReport}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-mint hover:bg-[var(--mint-btn-hover)] text-mint-ink text-xs font-semibold disabled:opacity-50"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>{diagBusy ? "Sending…" : "Send to Oalo Support"}</span>
+                    </button>
+                  )}
+                </div>
+
+                {diagStatus && (
+                  <div
+                    data-testid="diag-status"
+                    className="text-[11px] font-mono text-teal-eyebrow bg-[var(--teal-soft)] border border-[var(--teal-border)] rounded-lg px-2.5 py-1.5"
+                  >
+                    {diagStatus}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           {error && (
             <div className="px-3 py-2 rounded-xl bg-[var(--status-err-bg)] border border-[var(--status-err-border)] text-xs text-err">
