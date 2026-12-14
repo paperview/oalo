@@ -5,6 +5,19 @@ use std::fs::{create_dir_all, read_dir, read_to_string, remove_file, write};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredAttachment {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    pub kind: String, // "image" | "text" | "binary"
+    pub mime: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub id: String,
     pub role: String,
@@ -12,6 +25,8 @@ pub struct StoredMessage {
     pub reasoning: Option<String>,
     pub tokens: Option<u64>,
     pub tok_per_sec: Option<f64>,
+    #[serde(default)]
+    pub attachments: Vec<StoredAttachment>,
     pub created_at: String,
 }
 
@@ -129,6 +144,7 @@ mod tests {
                     reasoning: None,
                     tokens: None,
                     tok_per_sec: None,
+                    attachments: vec![],
                     created_at: "2026-12-12T00:00:00Z".into(),
                 },
                 StoredMessage {
@@ -138,6 +154,7 @@ mod tests {
                     reasoning: Some("Explain worktree isolation.".into()),
                     tokens: Some(12),
                     tok_per_sec: Some(45.0),
+                    attachments: vec![],
                     created_at: "2026-12-12T00:00:01Z".into(),
                 },
             ],

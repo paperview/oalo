@@ -8,6 +8,7 @@ mod design_studio;
 mod hardware;
 mod harmony;
 mod llama;
+mod local_tools;
 mod media_queue;
 mod platform_docs;
 mod providers;
@@ -49,6 +50,10 @@ use llama::{
     install_oalo_runtime, list_local_models, llama_log_path, load_runtime_prefs,
     save_runtime_prefs, scan_ollama_models, tail_log, BaseBridgeStatus, LocalGgufModel,
     ManagedLlamaStatus, OaloRuntimeStatus, OllamaModelCandidate, RuntimePrefs, SidecarManager,
+};
+use local_tools::{
+    inspect_chat_attachment, local_base64_transform, local_list_dir, local_read_file,
+    local_run_command, local_search_files, ChatAttachmentRecord, LocalToolOutput,
 };
 use media_queue::{
     run_ai_batch_organize, run_media_upload_queue, scan_upload_targets, AiBatchOrganizeRequest,
@@ -711,6 +716,58 @@ async fn base_bot_chat_stream(
     Ok(())
 }
 
+#[tauri::command]
+fn chat_inspect_attachment(path: String) -> Result<ChatAttachmentRecord, String> {
+    inspect_chat_attachment(&path)
+}
+
+#[tauri::command]
+fn local_list_dir_cmd(path: String, max_entries: Option<usize>) -> Result<LocalToolOutput, String> {
+    local_list_dir(&path, max_entries.unwrap_or(120))
+}
+
+#[tauri::command]
+fn local_read_file_cmd(
+    path: String,
+    offset: Option<usize>,
+    max_bytes: Option<usize>,
+) -> Result<LocalToolOutput, String> {
+    local_read_file(&path, offset.unwrap_or(0), max_bytes.unwrap_or(48 * 1024))
+}
+
+#[tauri::command]
+fn local_search_files_cmd(
+    dir: String,
+    query: String,
+    max_matches: Option<usize>,
+) -> Result<LocalToolOutput, String> {
+    local_search_files(&dir, &query, max_matches.unwrap_or(60))
+}
+
+#[tauri::command]
+fn local_base64_transform_cmd(
+    mode: String,
+    input_path: Option<String>,
+    text: Option<String>,
+    output_path: Option<String>,
+) -> Result<LocalToolOutput, String> {
+    local_base64_transform(
+        &mode,
+        input_path.as_deref(),
+        text.as_deref(),
+        output_path.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn local_run_command_cmd(
+    command: String,
+    cwd: Option<String>,
+    timeout_secs: Option<u64>,
+) -> Result<LocalToolOutput, String> {
+    local_run_command(&command, cwd.as_deref(), timeout_secs.unwrap_or(30)).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -883,6 +940,12 @@ pub fn run() {
             bot_connection_save,
             bot_connection_delete,
             base_bot_chat_stream,
+            chat_inspect_attachment,
+            local_list_dir_cmd,
+            local_read_file_cmd,
+            local_search_files_cmd,
+            local_base64_transform_cmd,
+            local_run_command_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Oalo")

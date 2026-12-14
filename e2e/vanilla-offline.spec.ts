@@ -254,4 +254,58 @@ test.describe("Oalo Desktop — Vanilla Offline Mode (No Base)", () => {
     // Opens directly into Design Studio on that exact auto-logged canvas
     await expect(page.getByText(/Auto \(Starter\) · demo-fitness-app/i).first()).toBeVisible();
   });
+
+  test("Local Chat supports photo multimodal vision attachments, base64 decode, and guided local shell approval", async ({
+    page,
+  }) => {
+    await installTauriMock(page, {
+      mode: "vanilla",
+      chatReplyChunks: [
+        "I see your photo and payload file. Let's decode the base64 payload and inspect the folder:\n\n",
+        '<oalo-action>{"type":"base64_transform","title":"Decode Secret Payload","mode":"decode","text":"SGVsbG8gZnJvbSBPYWxvIERlc2t0b3Ah"}</oalo-action>\n',
+        '<oalo-action>{"type":"run_command","title":"Count JSON Items","command":"jq length items.json"}</oalo-action>',
+      ],
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: /^Chat$/i }).click();
+
+    // 1. Attach a real 1x1 PNG photo via the file input -> renders Vision thumbnail chip
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const fileInput = page.locator('input[type="file"]').first();
+    await fileInput.setInputFiles({
+      name: "board-photo.png",
+      mimeType: "image/png",
+      buffer: tinyPng,
+    });
+
+    await expect(page.getByTestId("pending-attachment-image")).toBeVisible();
+    await expect(page.getByText(/board-photo\.png/i)).toBeVisible();
+    await expect(page.getByText(/Vision/i)).toBeVisible();
+
+    // 2. Send message -> verifies multimodal image_url was passed into stream_chat
+    const composer = page.locator("textarea").first();
+    await composer.fill("What is in this photo, and decode the base64 payload?");
+    await composer.press("Enter");
+
+    const sentReq = await page.evaluate(() => (window as any).__lastStreamChatReq);
+    const lastUserMsg = sentReq?.messages?.[sentReq.messages.length - 1];
+    expect(lastUserMsg?.images?.length).toBe(1);
+    expect(lastUserMsg?.images?.[0]?.data_url).toContain("data:image/png;base64,");
+
+    // 3. Base64 Decode card runs cleanly and shows decoded output
+    const b64Card = page.getByTestId("local-tool-card-base64_transform");
+    await expect(b64Card).toBeVisible();
+    await b64Card.getByRole("button", { name: /^Run$/i }).click();
+    await expect(b64Card.getByText("Hello from Oalo Desktop!")).toBeVisible();
+    await expect(b64Card.getByRole("button", { name: /Send Result to Assistant/i })).toBeVisible();
+
+    // 4. Local Shell card requires explicit "Approve & Run" by default -> executes on click
+    const cmdCard = page.getByTestId("local-tool-card-run_command");
+    await expect(cmdCard).toBeVisible();
+    await cmdCard.getByRole("button", { name: /Approve & Run/i }).click();
+    await expect(cmdCard.getByText(/ran: jq length items\.json/i)).toBeVisible();
+  });
 });

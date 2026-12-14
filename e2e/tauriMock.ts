@@ -373,6 +373,7 @@ export async function installTauriMock(page: Page, options: TauriMockOptions) {
 
         case "stream_chat": {
           const req = args.request as any;
+          (window as any).__lastStreamChatReq = req;
           const reqId = req.request_id;
           // Emit realistic <think>, fenced <oalo-action> (regression test for 'undefined'), and clean answer
           const chunks = opts.chatReplyChunks || [
@@ -395,6 +396,65 @@ export async function installTauriMock(page: Page, options: TauriMockOptions) {
           }, 30);
           return null;
         }
+
+        case "local_list_dir_cmd":
+          return {
+            ok: true,
+            summary: `Listed 2 entries in ${String(args.path || "/tmp/demo")}`,
+            output: `Directory: ${String(args.path || "/tmp/demo")}\n  [file] payload.b64 (32 bytes)\n  [file] screenshot.png (128 bytes)`,
+            exit_code: 0,
+            truncated: false,
+            written_path: null,
+            detected_kind: null,
+          };
+
+        case "local_read_file_cmd":
+          return {
+            ok: true,
+            summary: `Read 32 bytes from ${String(args.path || "payload.b64")}`,
+            output: "SGVsbG8gZnJvbSBPYWxvIERlc2t0b3Ah",
+            exit_code: 0,
+            truncated: false,
+            written_path: null,
+            detected_kind: "text/plain",
+          };
+
+        case "local_search_files_cmd":
+          return {
+            ok: true,
+            summary: `Found 1 match(es) for "${String(args.query || "")}"`,
+            output: `${String(args.dir || "/tmp/demo")}/payload.b64:1: SGVsbG8gZnJvbSBPYWxvIERlc2t0b3Ah`,
+            exit_code: 0,
+            truncated: false,
+            written_path: null,
+            detected_kind: null,
+          };
+
+        case "local_base64_transform_cmd": {
+          const mode = String(args.mode || "decode");
+          const raw = String(args.text || "SGVsbG8gZnJvbSBPYWxvIERlc2t0b3Ah");
+          const decoded = mode === "decode" ? atob(raw.trim()) : btoa(raw);
+          return {
+            ok: true,
+            summary: `Base64-${mode}d ${decoded.length} bytes (UTF-8 text)`,
+            output: decoded,
+            exit_code: 0,
+            truncated: false,
+            written_path: args.outputPath || null,
+            detected_kind: "text/plain",
+          };
+        }
+
+        case "local_run_command_cmd":
+          return {
+            ok: true,
+            summary: `Command exited 0 in ${String(args.cwd || "/tmp/demo")}`,
+            output: `ran: ${String(args.command || "")}`,
+            exit_code: 0,
+            truncated: false,
+            written_path: null,
+            detected_kind: null,
+          };
 
         case "cancel_chat_stream":
           return null;

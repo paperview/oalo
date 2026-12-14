@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpRight,
+  Binary,
   Box,
   Brain,
   Check,
@@ -13,19 +14,27 @@ import {
   Copy,
   Cpu,
   FileSearch,
+  FileText,
   FolderGit2,
+  FolderOpen,
   GitBranch,
+  Image as ImageIcon,
   KeyRound,
   Layers,
   Network,
   Palette,
+  Paperclip,
+  Play,
   Plus,
   RefreshCw,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import {
   cancelChatStream,
@@ -34,16 +43,25 @@ import {
   deleteSession,
   getAgentContextPreamble,
   getPlatformDocsContext,
+  inspectChatAttachment,
+  isTauri,
   listBaseBots,
   listLocalModels,
   listProjects,
   listSavedBotConnections,
   listSessions,
   loadSession,
+  localBase64Transform,
+  localListDir,
+  localReadFile,
+  localRunCommand,
+  localSearchFiles,
   onBaseBotConv,
   onChatChunk,
   onChatDone,
   onChatError,
+  pickChatFiles,
+  pickChatFolder,
   saveBotConnection,
   saveSession,
   startLlamaLocalFile,
@@ -51,15 +69,19 @@ import {
   streamChat,
   type BaseBotInfo,
   type BaseModelCatalog,
+  type ChatAttachmentRecord,
+  type ChatImagePart,
   type ChatSession,
   type ConnectedBaseInfo,
   type HardwareInfo,
   type LocalGgufModel,
   type LocalServerInfo,
+  type LocalToolOutput,
   type ManagedLlamaStatus,
   type ProjectRecord,
   type PublicBotConnection,
   type SessionSummary,
+  type StoredAttachment,
   type StoredMessage,
 } from "../lib/tauri";
 import { createThinkParser } from "../lib/thinkParser";
@@ -67,7 +89,9 @@ import { MarkdownProse } from "../components/MarkdownProse";
 import {
   analyzeVisualDesignGoal,
   buildUnifiedAssistantSystemPrompt,
+  isLocalToolAction,
   parseAssistantActions,
+  requiresApprovalForAction,
   type AssistantActionCard,
   type HarmonyCardDesignMode,
   type HarmonyCardRunMode,
@@ -246,6 +270,35 @@ export function LocalChatView({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [samplerMenuOpen, setSamplerMenuOpen] = useState(false);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+  // Local files, photos (multimodal vision), attached folder, and local tool execution state
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachmentRecord[]>([]);
+  const [attachedFolder, setAttachedFolder] = useState<{ path: string; listing: string } | null>(
+    null,
+  );
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [autoRunCommands, setAutoRunCommands] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("oalo-chat-autorun-tools") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [toolStates, setToolStates] = useState<
+    Record<
+      string,
+      { status: "running" | "done" | "error"; output?: LocalToolOutput; error?: string }
+    >
+  >({});
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const toggleAutoRunCommands = () => {
+    setAutoRunCommands((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("oalo-chat-autorun-tools", String(next));
+      } catch {}
+      return next;
+    });
+  };
   const [designHandoffMode, setDesignHandoffMode] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem("oalo-design-handoff");
@@ -649,9 +702,172 @@ export function LocalChatView({
     } catch {}
   };
 
+  const formatBytes = (n: number) => {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const readBrowserFileAsAttachment = (file: File): Promise<ChatAttachmentRecord> =>
+    new Promise((resolve, reject) => {
+      const mime = file.type || "application/octet-stream";
+      const isImg = mime.startsWith("image/") && mime !== "image/svg+xml";
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+      if (isImg) {
+        reader.onload = () => {
+          resolve({
+            id: makeId("att"),
+            name: file.name,
+            path: null,
+            kind: "image",
+            mime,
+            size_bytes: file.size,
+            data_url: String(reader.result || ""),
+            text_preview: null,
+            truncated: false,
+          });
+        };
+        reader.readAsDataURL(file);
+      } else {
+        reader.onload = () => {
+          const text = String(reader.result || "");
+          const truncated = text.length > 48 * 1024;
+          resolve({
+            id: makeId("att"),
+            name: file.name,
+            path: null,
+            kind: "text",
+            mime: mime === "application/octet-stream" ? "text/plain" : mime,
+            size_bytes: file.size,
+            data_url: null,
+            text_preview: truncated ? text.slice(0, 48 * 1024) : text,
+            truncated,
+          });
+        };
+        reader.readAsText(file);
+      }
+    });
+
+  const handleAttachFiles = async () => {
+    setErrorMsg(null);
+    if (isTauri()) {
+      try {
+        const paths = await pickChatFiles();
+        if (paths.length === 0) return;
+        const inspected = await Promise.all(paths.map((p) => inspectChatAttachment(p)));
+        setPendingAttachments((prev) => [...prev, ...inspected]);
+      } catch (e) {
+        setErrorMsg(String(e));
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleBrowserFileInput = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setErrorMsg(null);
+    try {
+      const records = await Promise.all(
+        Array.from(files).map((f) => readBrowserFileAsAttachment(f)),
+      );
+      setPendingAttachments((prev) => [...prev, ...records]);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const handleAttachFolder = async () => {
+    setErrorMsg(null);
+    try {
+      let folderPath: string | null = null;
+      if (isTauri()) {
+        folderPath = await pickChatFolder();
+      } else {
+        folderPath = activeProject?.path || window.prompt("Enter local folder path to attach:");
+      }
+      if (!folderPath) return;
+      const listed = await localListDir(folderPath, 80);
+      setAttachedFolder({ path: folderPath, listing: listed.output });
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const fileItems = items
+      .filter((it) => it.kind === "file")
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => Boolean(f));
+    if (fileItems.length === 0) return;
+    e.preventDefault();
+    try {
+      const records = await Promise.all(fileItems.map((f) => readBrowserFileAsAttachment(f)));
+      setPendingAttachments((prev) => [...prev, ...records]);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingOver(false);
+    const files = e.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    await handleBrowserFileInput(files);
+  };
+
+  const executeLocalTool = async (cardKey: string, act: AssistantActionCard) => {
+    setToolStates((prev) => ({ ...prev, [cardKey]: { status: "running" } }));
+    try {
+      let out: LocalToolOutput;
+      const defaultDir = attachedFolder?.path || activeProject?.path || null;
+      switch (act.type) {
+        case "list_dir":
+          out = await localListDir(act.path || defaultDir || ".");
+          break;
+        case "read_file":
+          out = await localReadFile(act.path || "", act.offset, act.max_bytes);
+          break;
+        case "search_files":
+          out = await localSearchFiles(act.dir || defaultDir || ".", act.query || "");
+          break;
+        case "base64_transform":
+          out = await localBase64Transform({
+            mode: act.mode || "decode",
+            inputPath: act.input_path || act.path || null,
+            text: act.text || null,
+            outputPath: act.output_path || null,
+          });
+          break;
+        case "run_command":
+          out = await localRunCommand(act.command || "", act.cwd || defaultDir, 30);
+          break;
+        default:
+          throw new Error(`Unsupported local tool: ${act.type}`);
+      }
+      setToolStates((prev) => ({ ...prev, [cardKey]: { status: "done", output: out } }));
+      return out;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setToolStates((prev) => ({ ...prev, [cardKey]: { status: "error", error: msg } }));
+      return null;
+    }
+  };
+
   const handleSend = async (overrideText?: string) => {
-    const text = (overrideText ?? input).trim();
-    if (!text || streamingReqId) return;
+    const rawText = (overrideText ?? input).trim();
+    const attached = overrideText ? [] : pendingAttachments;
+    if ((!rawText && attached.length === 0) || streamingReqId) return;
+    const text =
+      rawText ||
+      (attached.some((a) => a.kind === "image")
+        ? "Inspect the attached image(s) and describe what you see."
+        : "Inspect the attached local file(s).");
     if (!activeBotConn && !activeSession.model) {
       setErrorMsg(
         "No local model or Base bot active. Launch a GGUF in Models or select a Base Bot.",
@@ -660,13 +876,28 @@ export function LocalChatView({
     }
 
     setErrorMsg(null);
-    setInput("");
+    if (!overrideText) {
+      setInput("");
+      setPendingAttachments([]);
+    }
     stickToBottomRef.current = true;
+
+    const storedAttachments: StoredAttachment[] = attached.map((a) => ({
+      id: a.id,
+      name: a.name,
+      path: a.path ?? null,
+      kind: a.kind,
+      mime: a.mime,
+      size_bytes: a.size_bytes,
+      // Keep thumbnail data_url in session history when reasonably sized (<= 2 MB)
+      data_url: a.kind === "image" && a.data_url && a.data_url.length <= 2_800_000 ? a.data_url : null,
+    }));
 
     const userMsg: StoredMessage = {
       id: makeId("msg"),
       role: "user",
       content: text,
+      attachments: storedAttachments,
       created_at: new Date().toISOString(),
     };
     const assistId = makeId("msg");
@@ -695,6 +926,28 @@ export function LocalChatView({
     setStreamingReqId(reqId);
     setStreamStartMs(Date.now());
 
+    // Build structured file context block for text & binary attachments
+    const fileContextParts: string[] = [];
+    const imageParts: ChatImagePart[] = [];
+    for (const a of attached) {
+      if (a.kind === "image" && a.data_url) {
+        imageParts.push({ data_url: a.data_url, detail: "auto" });
+        fileContextParts.push(
+          `[Attached photo: "${a.name}" (${a.mime}, ${formatBytes(a.size_bytes)})${a.path ? ` | local_path: ${a.path}` : ""}]`,
+        );
+      } else if (a.kind === "text") {
+        fileContextParts.push(
+          `[Attached local file: "${a.name}" (${a.mime}, ${formatBytes(a.size_bytes)})${a.path ? ` | local_path: ${a.path}` : ""}${a.truncated ? " | preview truncated at 48 KB" : ""}]\n\`\`\`\n${a.text_preview || ""}\n\`\`\``,
+        );
+      } else {
+        fileContextParts.push(
+          `[Attached binary file: "${a.name}" (${a.mime}, ${formatBytes(a.size_bytes)})${a.path ? ` | local_path: ${a.path}` : ""} — use local tools (base64_transform or run_command) on local_path if you need to inspect or decode it.]`,
+        );
+      }
+    }
+    const composedUserPrompt =
+      fileContextParts.length > 0 ? `${fileContextParts.join("\n\n")}\n\n${text}` : text;
+
     if (activeBotConn) {
       const convKey = `${updatedSession.id}::${activeBotConn.id}`;
       const existingConvId = baseConvIds[convKey] ?? null;
@@ -703,7 +956,7 @@ export function LocalChatView({
           request_id: reqId,
           connection_id: activeBotConn.id,
           conversation_id: existingConvId,
-          text,
+          text: composedUserPrompt,
         });
       } catch (e) {
         setStreamingReqId(null);
@@ -726,19 +979,31 @@ export function LocalChatView({
       workspacePreamble,
       activeAppName: activeProject?.name || null,
       designHandoffMode,
+      attachedFolder,
     });
 
-    const apiMessages: Array<{ role: string; content: string }> = [
+    const apiMessages: Array<{ role: string; content: string; images?: ChatImagePart[] }> = [
       { role: "system", content: unifiedSystem },
     ];
     for (const m of activeSession.messages) {
-      apiMessages.push({ role: m.role, content: m.content });
+      const priorImgs: ChatImagePart[] = (m.attachments || [])
+        .filter((a) => a.kind === "image" && Boolean(a.data_url))
+        .map((a) => ({ data_url: a.data_url!, detail: "auto" }));
+      apiMessages.push({
+        role: m.role,
+        content: m.content,
+        ...(priorImgs.length > 0 ? { images: priorImgs } : {}),
+      });
     }
     const finalUserContent =
       platformDocs?.context_block && platformDocs.context_block.trim()
-        ? `${platformDocs.context_block}\n\n${userMsg.content}`
-        : userMsg.content;
-    apiMessages.push({ role: "user", content: finalUserContent });
+        ? `${platformDocs.context_block}\n\n${composedUserPrompt}`
+        : composedUserPrompt;
+    apiMessages.push({
+      role: "user",
+      content: finalUserContent,
+      ...(imageParts.length > 0 ? { images: imageParts } : {}),
+    });
 
     try {
       await streamChat({
@@ -880,8 +1145,30 @@ export function LocalChatView({
         </aside>
       )}
 
-      {/* Main Editorial Reading Canvas */}
-      <div className="flex-1 flex flex-col min-w-0 bg-canvas oalo-horizon relative">
+      {/* Main Editorial Reading Canvas (supports Drag & Drop photos/files) */}
+      <div
+        className="flex-1 flex flex-col min-w-0 bg-canvas oalo-horizon relative"
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!isDraggingOver) setIsDraggingOver(true);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+          setIsDraggingOver(false);
+        }}
+        onDrop={handleDrop}
+      >
+        {isDraggingOver && (
+          <div className="absolute inset-3 z-40 rounded-2xl border-2 border-dashed border-teal-bright bg-canvas/90 backdrop-blur-md flex flex-col items-center justify-center gap-2 pointer-events-none">
+            <Paperclip className="w-7 h-7 text-teal-bright" />
+            <div className="text-sm font-medium text-ink">
+              Drop photos or local files to attach to chat
+            </div>
+            <div className="text-xs text-ink-muted">
+              Images go via multimodal vision · text, JSON, code &amp; base64 files attach with local paths
+            </div>
+          </div>
+        )}
         {/* Whisper-quiet Thread Header (only shown once conversation starts) */}
         {activeSession.messages.length > 0 && (
           <div className="h-10 shrink-0 px-6 flex items-center justify-between gap-2 border-b border-hairline/70 relative z-10">
@@ -1079,8 +1366,43 @@ export function LocalChatView({
                             <Copy className="w-3.5 h-3.5" />
                           )}
                         </button>
-                        <div className="rounded-[18px] rounded-br-[5px] bg-bubble border border-hairline px-4 py-2.5 text-[14px] leading-[1.6] text-ink whitespace-pre-wrap break-words shadow-[inset_0_1px_0_var(--border-specular)]">
-                          {m.content}
+                        <div className="rounded-[18px] rounded-br-[5px] bg-bubble border border-hairline px-4 py-2.5 text-[14px] leading-[1.6] text-ink whitespace-pre-wrap break-words shadow-[inset_0_1px_0_var(--border-specular)] space-y-2">
+                          {m.attachments && m.attachments.length > 0 && (
+                            <div className="flex flex-wrap gap-2 pb-1">
+                              {m.attachments.map((att) =>
+                                att.kind === "image" && att.data_url ? (
+                                  <div
+                                    key={att.id}
+                                    className="relative rounded-xl overflow-hidden border border-hairline bg-code max-w-[200px]"
+                                  >
+                                    <img
+                                      src={att.data_url}
+                                      alt={att.name}
+                                      className="max-h-36 w-auto object-cover block"
+                                    />
+                                    <div className="px-2 py-0.5 text-[10px] font-mono text-ink-muted truncate bg-card/90 border-t border-hairline">
+                                      {att.name}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div
+                                    key={att.id}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-code border border-hairline text-[11px] font-mono text-ink-secondary"
+                                    title={att.path || att.name}
+                                  >
+                                    {att.kind === "image" ? (
+                                      <ImageIcon className="w-3 h-3 text-teal-eyebrow shrink-0" />
+                                    ) : (
+                                      <FileText className="w-3 h-3 text-teal-eyebrow shrink-0" />
+                                    )}
+                                    <span className="truncate max-w-[180px]">{att.name}</span>
+                                    <span className="text-ink-faint">{formatBytes(att.size_bytes)}</span>
+                                  </div>
+                                ),
+                              )}
+                            </div>
+                          )}
+                          <div>{m.content}</div>
                         </div>
                       </div>
                     </div>
@@ -1182,9 +1504,151 @@ export function LocalChatView({
                               {cleanContent && (
                                 <MarkdownProse content={cleanContent} streaming={isThisStreaming} />
                               )}
-                              {!isThisStreaming && actions.length > 0 && onExecuteAction && (
+                              {!isThisStreaming && actions.length > 0 && (
                                 <div className="flex flex-col gap-2 pt-1">
                                   {actions.map((act, aIdx) => {
+                                    const cardKey = `${m.id}_act_${aIdx}`;
+
+                                    // ── Inline Local File / Base64 / Command Tool Card ──
+                                    if (isLocalToolAction(act)) {
+                                      const toolState = toolStates[cardKey];
+                                      const needsApproval =
+                                        requiresApprovalForAction(act) && !autoRunCommands;
+                                      const ToolIcon =
+                                        act.type === "base64_transform"
+                                          ? Binary
+                                          : act.type === "run_command"
+                                            ? Terminal
+                                            : act.type === "list_dir"
+                                              ? FolderOpen
+                                              : act.type === "search_files"
+                                                ? FileSearch
+                                                : FileText;
+                                      const toolBadge =
+                                        act.type === "base64_transform"
+                                          ? `Base64 ${act.mode === "encode" ? "Encode" : "Decode"}`
+                                          : act.type === "run_command"
+                                            ? "Local Shell"
+                                            : act.type === "list_dir"
+                                              ? "List Folder"
+                                              : act.type === "search_files"
+                                                ? "Search Files"
+                                                : "Read File";
+                                      const detailLine =
+                                        act.type === "run_command"
+                                          ? act.command
+                                          : act.type === "base64_transform"
+                                            ? [
+                                                act.input_path || act.path || (act.text ? `"${act.text.slice(0, 40)}${act.text.length > 40 ? "…" : ""}"` : ""),
+                                                act.output_path ? `→ ${act.output_path}` : "",
+                                              ]
+                                                .filter(Boolean)
+                                                .join(" ")
+                                            : act.type === "search_files"
+                                              ? `"${act.query || ""}" in ${act.dir || attachedFolder?.path || "."}`
+                                              : act.path || attachedFolder?.path || ".";
+
+                                      return (
+                                        <div
+                                          key={cardKey}
+                                          data-testid={`local-tool-card-${act.type}`}
+                                          className={`w-full rounded-xl border bg-card overflow-hidden ${
+                                            needsApproval && !toolState
+                                              ? "border-[var(--status-warn-border)]"
+                                              : "border-[var(--teal-border)]"
+                                          }`}
+                                        >
+                                          <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                                            <div className="min-w-0 flex items-center gap-2.5">
+                                              <div
+                                                className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${
+                                                  needsApproval && !toolState
+                                                    ? "bg-[var(--status-warn-bg)] border-[var(--status-warn-border)] text-warn"
+                                                    : "bg-[var(--teal-soft)] border-[var(--teal-border)] text-teal-bright"
+                                                }`}
+                                              >
+                                                {needsApproval && !toolState ? (
+                                                  <ShieldAlert className="w-4 h-4" />
+                                                ) : (
+                                                  <ToolIcon className="w-4 h-4" />
+                                                )}
+                                              </div>
+                                              <div className="min-w-0">
+                                                <div className="flex items-center gap-2">
+                                                  <span className="text-xs font-semibold text-ink truncate">
+                                                    {act.title}
+                                                  </span>
+                                                  <span className="px-1.5 py-0.2 rounded bg-code border border-hairline font-mono text-[9.5px] text-teal-eyebrow shrink-0">
+                                                    {toolBadge}
+                                                  </span>
+                                                </div>
+                                                {detailLine && (
+                                                  <div className="text-[11px] font-mono text-ink-muted truncate mt-0.5">
+                                                    {detailLine}
+                                                  </div>
+                                                )}
+                                              </div>
+                                            </div>
+                                            <button
+                                              type="button"
+                                              disabled={toolState?.status === "running"}
+                                              onClick={() => executeLocalTool(cardKey, act)}
+                                              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold transition-colors shrink-0 disabled:opacity-50 ${
+                                                needsApproval
+                                                  ? "bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200"
+                                                  : "bg-mint hover:bg-[var(--mint-btn-hover)] text-mint-ink"
+                                              }`}
+                                            >
+                                              <Play className="w-3 h-3 fill-current" />
+                                              {toolState?.status === "running"
+                                                ? "Running…"
+                                                : toolState?.status === "done"
+                                                  ? "Run Again"
+                                                  : needsApproval
+                                                    ? "Approve & Run"
+                                                    : "Run"}
+                                            </button>
+                                          </div>
+
+                                          {toolState?.error && (
+                                            <div className="px-3.5 py-2 border-t border-[var(--status-err-border)] bg-[var(--status-err-bg)] text-[11px] font-mono text-err">
+                                              {toolState.error}
+                                            </div>
+                                          )}
+
+                                          {toolState?.output && (
+                                            <div className="border-t border-hairline bg-code/80 px-3.5 py-2.5 space-y-2">
+                                              <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono">
+                                                <span
+                                                  className={
+                                                    toolState.output.ok ? "text-ok" : "text-err"
+                                                  }
+                                                >
+                                                  {toolState.output.summary}
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  disabled={Boolean(streamingReqId)}
+                                                  onClick={() =>
+                                                    handleSend(
+                                                      `[Local Tool Output: ${toolBadge} — ${toolState.output!.summary}]\n\`\`\`\n${toolState.output!.output}\n\`\`\`\nContinue with this result.`,
+                                                    )
+                                                  }
+                                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-2 hover:bg-surface-3 border border-[var(--teal-border)] text-teal-eyebrow disabled:opacity-40"
+                                                >
+                                                  Send Result to Assistant →
+                                                </button>
+                                              </div>
+                                              <pre className="text-[11px] font-mono text-ink-body whitespace-pre-wrap break-words max-h-56 overflow-y-auto leading-relaxed">
+                                                {toolState.output.output}
+                                              </pre>
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    }
+
+                                    if (!onExecuteAction) return null;
                                     const Icon =
                                       act.type === "open_design"
                                         ? Palette
@@ -1209,7 +1673,6 @@ export function LocalChatView({
                                       (act.type === "open_design" || act.type === "branch_3d") &&
                                       act.suggestions &&
                                       act.suggestions.length > 0;
-                                    const cardKey = `${m.id}_act_${aIdx}`;
                                     const isHarmonyCard = act.type === "plan_harmony";
                                     const isVisualHarmony =
                                       isHarmonyCard &&
@@ -1410,12 +1873,88 @@ export function LocalChatView({
               </div>
             )}
 
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => handleBrowserFileInput(e.target.files)}
+            />
+
             <div className="rounded-[20px] bg-[var(--bg-composer)] backdrop-blur-2xl border border-hairline-strong shadow-[var(--shadow-float)] focus-within:border-teal-bright/60 focus-within:shadow-[0_0_0_3px_var(--teal-soft),var(--shadow-float)] transition-all">
+              {/* Attached Local Files, Photos (Vision), & Scoped Folder Tray */}
+              {(pendingAttachments.length > 0 || attachedFolder) && (
+                <div className="px-3.5 pt-3 pb-1 flex flex-wrap items-center gap-2 border-b border-hairline/60">
+                  {attachedFolder && (
+                    <div
+                      data-testid="attached-folder-chip"
+                      className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-xl bg-[var(--teal-soft)] border border-[var(--teal-border)] text-[11px] font-mono text-teal-eyebrow"
+                      title={attachedFolder.path}
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate max-w-[200px]">
+                        {attachedFolder.path.split(/[\\/]/).filter(Boolean).pop() || attachedFolder.path}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setAttachedFolder(null)}
+                        className="p-0.5 rounded hover:bg-surface-2 text-ink-muted hover:text-ink"
+                        title="Detach local folder"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+                  {pendingAttachments.map((att) => (
+                    <div
+                      key={att.id}
+                      data-testid={`pending-attachment-${att.kind}`}
+                      className="inline-flex items-center gap-2 pl-1.5 pr-2 py-1 rounded-xl bg-code border border-hairline text-[11px]"
+                      title={att.path || att.name}
+                    >
+                      {att.kind === "image" && att.data_url ? (
+                        <img
+                          src={att.data_url}
+                          alt={att.name}
+                          className="w-7 h-7 rounded-lg object-cover border border-hairline shrink-0"
+                        />
+                      ) : (
+                        <div className="w-7 h-7 rounded-lg bg-surface-2 border border-hairline flex items-center justify-center shrink-0">
+                          <FileText className="w-3.5 h-3.5 text-teal-eyebrow" />
+                        </div>
+                      )}
+                      <div className="min-w-0 leading-tight">
+                        <div className="font-mono text-[11px] text-ink truncate max-w-[150px]">
+                          {att.name}
+                        </div>
+                        <div className="font-mono text-[9.5px] text-ink-muted flex items-center gap-1">
+                          <span>{formatBytes(att.size_bytes)}</span>
+                          {att.kind === "image" && (
+                            <span className="text-teal-eyebrow">· Vision</span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                        }
+                        className="p-0.5 rounded hover:bg-surface-2 text-ink-muted hover:text-ink"
+                        title="Remove attachment"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <textarea
                 ref={textareaRef}
                 rows={1}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
+                onPaste={handlePaste}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
@@ -1426,9 +1965,9 @@ export function LocalChatView({
                   activeBotConn
                     ? `Message ${activeBotConn.label} (Base Knowledge Graph)…`
                     : activeHostedModel
-                      ? `Message ${activeHostedModel.short_label} via Oalo Base…`
+                      ? `Message ${activeHostedModel.short_label} via Oalo Base (paste or attach photos/files)…`
                       : activeSession.model
-                        ? `Message ${shortModel(activeSession.model)} privately…`
+                        ? `Message ${shortModel(activeSession.model)} privately (paste or attach photos/files)…`
                         : "Launch a local model in Models or pick an Oalo Base model…"
                 }
                 className="w-full px-4 pt-3.5 pb-2 bg-transparent text-[14px] leading-[1.55] text-ink placeholder:text-ink-faint focus:outline-none resize-none max-h-[196px]"
@@ -1824,6 +2363,53 @@ export function LocalChatView({
                     </span>
                   </button>
 
+                  {/* Attach Local Files or Photos (Multimodal Vision) */}
+                  <button
+                    type="button"
+                    onClick={handleAttachFiles}
+                    className="h-7 px-2 rounded-full bg-transparent hover:bg-surface-2 border border-transparent hover:border-hairline text-[11.5px] text-ink-secondary hover:text-ink inline-flex items-center gap-1 transition-colors"
+                    title="Attach photos (multimodal vision) or local files to chat — or drag/drop & paste screenshots"
+                  >
+                    <Paperclip className="w-3.5 h-3.5 text-teal-eyebrow" />
+                    <span className="hidden md:inline">Attach</span>
+                  </button>
+
+                  {/* Attach Local Folder for File Awareness & Local Operations */}
+                  <button
+                    type="button"
+                    onClick={handleAttachFolder}
+                    className={`h-7 px-2 rounded-full border text-[11.5px] inline-flex items-center gap-1 transition-colors ${
+                      attachedFolder
+                        ? "bg-[var(--teal-soft)] border-[var(--teal-border)] text-teal-eyebrow"
+                        : "bg-transparent hover:bg-surface-2 border-transparent hover:border-hairline text-ink-secondary hover:text-ink"
+                    }`}
+                    title="Attach a local folder so the assistant can inspect files and run local tools (base64, search, shell)"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span className="hidden lg:inline">Folder</span>
+                  </button>
+
+                  {/* Local Command Safety Toggle (Ask before running vs Auto-run) */}
+                  <button
+                    type="button"
+                    onClick={toggleAutoRunCommands}
+                    className={`h-7 px-2 rounded-full border text-[11px] font-mono inline-flex items-center gap-1 transition-colors ${
+                      autoRunCommands
+                        ? "bg-[var(--status-warn-bg)] border-[var(--status-warn-border)] text-warn"
+                        : "bg-transparent hover:bg-surface-2 border-transparent hover:border-hairline text-ink-muted hover:text-ink"
+                    }`}
+                    title={
+                      autoRunCommands
+                        ? "Auto-run enabled: local shell & file-write tools run without an approval prompt (click to switch to Ask before running)"
+                        : "Ask before running: local shell & file-write commands require clicking Approve & Run (click to enable Auto-run)"
+                    }
+                  >
+                    <Terminal className="w-3 h-3" />
+                    <span className="hidden xl:inline">
+                      {autoRunCommands ? "Auto-run" : "Ask"}
+                    </span>
+                  </button>
+
                   {/* Upload / Import File to Base (CSV / JSON / PDF / Knowledge Graph) */}
                   {onOpenImportModal && (
                     <button
@@ -1933,7 +2519,7 @@ export function LocalChatView({
                   ) : (
                     <button
                       onClick={() => handleSend()}
-                      disabled={!input.trim()}
+                      disabled={!input.trim() && pendingAttachments.length === 0}
                       className="w-8 h-8 rounded-full bg-mint hover:bg-[var(--mint-btn-hover)] disabled:opacity-25 text-mint-ink shadow-[0_4px_16px_rgba(68,216,185,0.28)] flex items-center justify-center transition-all active:scale-95"
                       title="Send message (Enter)"
                     >

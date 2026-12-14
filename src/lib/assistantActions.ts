@@ -3,7 +3,12 @@ export type AssistantActionKind =
   | "branch_3d"
   | "start_thread"
   | "plan_harmony"
-  | "open_base";
+  | "open_base"
+  | "list_dir"
+  | "read_file"
+  | "search_files"
+  | "base64_transform"
+  | "run_command";
 
 export type HarmonyCardRunMode = "guided" | "auto";
 export type HarmonyCardDesignMode = "canvas" | "auto_on_brand" | "auto_fresh" | "skip";
@@ -18,6 +23,34 @@ export interface AssistantActionCard {
   kind?: "ui" | "scene3d";
   runMode?: HarmonyCardRunMode;
   designMode?: HarmonyCardDesignMode;
+  // Local file & command tool fields
+  path?: string;
+  dir?: string;
+  query?: string;
+  offset?: number;
+  max_bytes?: number;
+  mode?: "decode" | "encode";
+  input_path?: string;
+  text?: string;
+  output_path?: string;
+  command?: string;
+  cwd?: string;
+}
+
+export function isLocalToolAction(act: AssistantActionCard): boolean {
+  return (
+    act.type === "list_dir" ||
+    act.type === "read_file" ||
+    act.type === "search_files" ||
+    act.type === "base64_transform" ||
+    act.type === "run_command"
+  );
+}
+
+export function requiresApprovalForAction(act: AssistantActionCard): boolean {
+  if (act.type === "run_command") return true;
+  if (act.type === "base64_transform" && Boolean(act.output_path?.trim())) return true;
+  return false;
 }
 
 export interface VisualDesignAnalysis {
@@ -70,11 +103,21 @@ export function buildUnifiedAssistantSystemPrompt(opts: {
   workspacePreamble?: string | null;
   activeAppName?: string | null;
   designHandoffMode?: boolean;
+  attachedFolder?: { path: string; listing: string } | null;
 }): string {
   const sections: string[] = [opts.baseSystemPrompt.trim()];
 
   if (opts.workspacePreamble?.trim()) {
     sections.push(opts.workspacePreamble.trim());
+  }
+
+  if (opts.attachedFolder?.path) {
+    sections.push(
+      `[Attached Local Folder Context]
+The user attached local folder: ${opts.attachedFolder.path}
+Shallow listing:
+${opts.attachedFolder.listing}`,
+    );
   }
 
   const deferDesign = opts.designHandoffMode ?? true;
@@ -85,12 +128,24 @@ export function buildUnifiedAssistantSystemPrompt(opts: {
     : "";
 
   sections.push(
-    `[Oalo Desktop Orchestrator Actions]
-You run inside Oalo Desktop alongside Design Studio (2D UI + 3D Scene Builder), isolated Worktree Threads, and Local Harmony multi-agent squads.${
+    `[Oalo Desktop Orchestrator & Local File Tools]
+You run inside Oalo Desktop alongside Design Studio (2D UI + 3D Scene Builder), isolated Worktree Threads, Local Harmony multi-agent squads, AND direct local file/operation tools.${
       opts.activeAppName ? ` Active App: "${opts.activeAppName}".` : " No active App is currently selected."
     }${designGuidance}
-- For normal non-visual Q&A, explanations, or brainstorming, answer directly in clean markdown with NO action tags.
-- When it genuinely helps the user take the next step, append one concise <oalo-action>{...}</oalo-action> JSON block at the end of your reply (do NOT wrap <oalo-action> inside markdown \`\`\` code fences):
+- Photos / images attached by the user are delivered natively via multimodal vision when supported by the active model. Inspect them directly.
+- Attached text files include their full local path and content preview. For larger files, binary files, folders, or local transforms (base64 decode/encode, jq, python3, grep, etc.), emit a concise <oalo-action>{...}</oalo-action> block (do NOT wrap <oalo-action> inside markdown \`\`\` code fences):
+  Local File & Operation Tools:
+  - List a local directory (read-only):
+    <oalo-action>{"type":"list_dir","title":"List Folder","path":"/abs/path/to/dir"}</oalo-action>
+  - Read a local file (read-only):
+    <oalo-action>{"type":"read_file","title":"Read File","path":"/abs/path/to/file"}</oalo-action>
+  - Search text inside a local folder (read-only):
+    <oalo-action>{"type":"search_files","title":"Search Folder","dir":"/abs/path/to/dir","query":"needle"}</oalo-action>
+  - Native Base64 decode or encode (local file or inline string, optional output_path to save decoded bytes):
+    <oalo-action>{"type":"base64_transform","title":"Base64 Decode Payload","mode":"decode","input_path":"/abs/path/file.b64","output_path":"/abs/path/out.bin"}</oalo-action>
+  - Run a local shell command (e.g. python3, jq, exiftool, ffmpeg — Desktop asks user to approve before running unless Auto-run is enabled):
+    <oalo-action>{"type":"run_command","title":"Run Local Command","command":"jq '.items | length' data.json","cwd":"/abs/path/to/dir"}</oalo-action>
+  Workspace & Build Actions:
   1. Visual / UI exploration:
      <oalo-action>{"type":"open_design","title":"Explore UI Directions","prompt":"concise design brief","suggestions":["Direction 1: ...","Direction 2: ...","Direction 3: ..."]}</oalo-action>
   2. 3D scene / lighting / environment iteration:
@@ -99,7 +154,7 @@ You run inside Oalo Desktop alongside Design Studio (2D UI + 3D Scene Builder), 
      <oalo-action>{"type":"start_thread","title":"Fix Rate Limiter","prompt":"concrete task instructions"}</oalo-action>
   4. Sizeable multi-file feature or refactor (Local Harmony multi-agent DAG):
      <oalo-action>{"type":"plan_harmony","title":"Build Billing + Tests","prompt":"full feature spec"}</oalo-action>
-  5. ONLY if the user explicitly asks about hosted Auth, Postgres, Realtime Sync, Payments, Email, Private Git, Permissioned Knowledge Graphs (canons, world-building, legal/policy databases, tiered member knowledge, shared multi-agent memory), or Live Deployment and has no Base:
+  5. ONLY if the user explicitly asks about hosted Auth, Postgres, Realtime Sync, Payments, Email, Private Git, Permissioned Knowledge Graphs, or Live Deployment and has no Base:
      <oalo-action>{"type":"open_base","title":"Explore Oalo Base","reason":"short factual reason"}</oalo-action>
 - Never invent fake action types. Keep JSON strictly valid on a single line.`,
   );
@@ -113,6 +168,11 @@ const VALID_TYPES = new Set<AssistantActionKind>([
   "start_thread",
   "plan_harmony",
   "open_base",
+  "list_dir",
+  "read_file",
+  "search_files",
+  "base64_transform",
+  "run_command",
 ]);
 
 export function parseAssistantActions(content: string): {
@@ -142,6 +202,18 @@ export function parseAssistantActions(content: string): {
           reason: parsed.reason ? String(parsed.reason) : undefined,
           suggestions: rawSugg && rawSugg.length > 0 ? rawSugg : undefined,
           kind: parsed.kind === "scene3d" || parsed.kind === "ui" ? parsed.kind : undefined,
+          path: parsed.path ? String(parsed.path) : undefined,
+          dir: parsed.dir ? String(parsed.dir) : undefined,
+          query: parsed.query ? String(parsed.query) : undefined,
+          offset: typeof parsed.offset === "number" ? parsed.offset : undefined,
+          max_bytes: typeof parsed.max_bytes === "number" ? parsed.max_bytes : undefined,
+          mode:
+            parsed.mode === "decode" || parsed.mode === "encode" ? parsed.mode : undefined,
+          input_path: parsed.input_path ? String(parsed.input_path) : undefined,
+          text: parsed.text ? String(parsed.text) : undefined,
+          output_path: parsed.output_path ? String(parsed.output_path) : undefined,
+          command: parsed.command ? String(parsed.command) : undefined,
+          cwd: parsed.cwd ? String(parsed.cwd) : undefined,
         });
       }
     } catch {
@@ -176,5 +248,15 @@ function defaultTitleFor(kind: AssistantActionKind): string {
       return "Plan Harmony Wave";
     case "open_base":
       return "Connect Oalo Base";
+    case "list_dir":
+      return "List Local Folder";
+    case "read_file":
+      return "Read Local File";
+    case "search_files":
+      return "Search Local Files";
+    case "base64_transform":
+      return "Base64 Transform";
+    case "run_command":
+      return "Run Local Command";
   }
 }

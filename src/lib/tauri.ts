@@ -300,6 +300,43 @@ export interface RuntimePrefs {
   last_model: LastLocalModel | null;
 }
 
+export interface ChatImagePart {
+  data_url: string;
+  detail?: string;
+}
+
+export interface ChatAttachmentRecord {
+  id: string;
+  name: string;
+  path?: string | null;
+  kind: "image" | "text" | "binary" | string;
+  mime: string;
+  size_bytes: number;
+  data_url?: string | null;
+  text_preview?: string | null;
+  truncated?: boolean;
+}
+
+export interface StoredAttachment {
+  id: string;
+  name: string;
+  path?: string | null;
+  kind: "image" | "text" | "binary" | string;
+  mime: string;
+  size_bytes: number;
+  data_url?: string | null;
+}
+
+export interface LocalToolOutput {
+  ok: boolean;
+  summary: string;
+  output: string;
+  exit_code?: number | null;
+  truncated?: boolean;
+  written_path?: string | null;
+  detected_kind?: string | null;
+}
+
 export interface StoredMessage {
   id: string;
   role: "user" | "assistant" | "system";
@@ -307,6 +344,7 @@ export interface StoredMessage {
   reasoning?: string | null;
   tokens?: number | null;
   tok_per_sec?: number | null;
+  attachments?: StoredAttachment[];
   created_at: string;
 }
 
@@ -626,11 +664,42 @@ export const streamChat = (request: {
   request_id: string;
   base_url: string;
   model: string;
-  messages: Array<{ role: string; content: string }>;
+  messages: Array<{ role: string; content: string; images?: ChatImagePart[] }>;
   temperature?: number;
   top_p?: number;
   max_tokens?: number;
 }) => invoke<void>("stream_chat", { request });
+
+export const inspectChatAttachment = (path: string) =>
+  invoke<ChatAttachmentRecord>("chat_inspect_attachment", { path });
+export const localListDir = (path: string, maxEntries?: number) =>
+  invoke<LocalToolOutput>("local_list_dir_cmd", { path, maxEntries: maxEntries ?? 120 });
+export const localReadFile = (path: string, offset?: number, maxBytes?: number) =>
+  invoke<LocalToolOutput>("local_read_file_cmd", {
+    path,
+    offset: offset ?? 0,
+    maxBytes: maxBytes ?? 48 * 1024,
+  });
+export const localSearchFiles = (dir: string, query: string, maxMatches?: number) =>
+  invoke<LocalToolOutput>("local_search_files_cmd", { dir, query, maxMatches: maxMatches ?? 60 });
+export const localBase64Transform = (params: {
+  mode: "decode" | "encode";
+  inputPath?: string | null;
+  text?: string | null;
+  outputPath?: string | null;
+}) =>
+  invoke<LocalToolOutput>("local_base64_transform_cmd", {
+    mode: params.mode,
+    inputPath: params.inputPath ?? null,
+    text: params.text ?? null,
+    outputPath: params.outputPath ?? null,
+  });
+export const localRunCommand = (command: string, cwd?: string | null, timeoutSecs?: number) =>
+  invoke<LocalToolOutput>("local_run_command_cmd", {
+    command,
+    cwd: cwd ?? null,
+    timeoutSecs: timeoutSecs ?? 30,
+  });
 
 export const cancelChatStream = (requestId: string) =>
   invoke<void>("cancel_chat_stream", { requestId });
@@ -1058,6 +1127,28 @@ export async function pickDataImportFile(): Promise<string | null> {
         extensions: ["csv", "tsv", "json", "jsonl", "ndjson", "pdf", "md", "txt", "png", "jpg", "jpeg", "webp"],
       },
     ],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickChatFiles(): Promise<string[]> {
+  if (!isTauri()) return [];
+  const selected = await openDialog({
+    directory: false,
+    multiple: true,
+    title: "Attach photos or local files to chat",
+  });
+  if (Array.isArray(selected)) return selected;
+  if (typeof selected === "string") return [selected];
+  return [];
+}
+
+export async function pickChatFolder(): Promise<string | null> {
+  if (!isTauri()) return null;
+  const selected = await openDialog({
+    directory: true,
+    multiple: false,
+    title: "Attach a local folder for file awareness & tools",
   });
   return typeof selected === "string" ? selected : null;
 }

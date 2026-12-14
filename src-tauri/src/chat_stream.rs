@@ -16,9 +16,18 @@ pub struct StreamRegistry {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ChatImagePart {
+    pub data_url: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ChatMessageInput {
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<ChatImagePart>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,9 +90,34 @@ where
     F: FnMut(&str, &str),
 {
     let url = format!("{}/chat/completions", req.base_url.trim_end_matches('/'));
+    let serialized_messages: Vec<Value> = req
+        .messages
+        .iter()
+        .map(|m| {
+            if m.images.is_empty() {
+                json!({ "role": m.role, "content": m.content })
+            } else {
+                let mut parts: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
+                if !m.content.trim().is_empty() {
+                    parts.push(json!({ "type": "text", "text": m.content }));
+                }
+                for img in &m.images {
+                    let mut img_obj = json!({ "url": img.data_url });
+                    if let Some(ref detail) = img.detail {
+                        img_obj["detail"] = json!(detail);
+                    }
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": img_obj,
+                    }));
+                }
+                json!({ "role": m.role, "content": parts })
+            }
+        })
+        .collect();
     let mut payload = json!({
         "model": req.model,
-        "messages": req.messages.iter().map(|m| json!({ "role": m.role, "content": m.content })).collect::<Vec<_>>(),
+        "messages": serialized_messages,
         "stream": true,
     });
     if let Some(t) = req.temperature {
@@ -451,6 +485,7 @@ mod tests {
             messages: vec![ChatMessageInput {
                 role: "user".into(),
                 content: "Say hello".into(),
+                images: vec![],
             }],
             temperature: Some(0.4),
             top_p: Some(0.9),
